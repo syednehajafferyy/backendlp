@@ -1,7 +1,10 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 import handler from '../../api/index';
+import * as appModule from '../../src/app';
 import { EnvValidationError, parseEnv, resetEnvCacheForTesting } from '../../src/config/env';
 import { disconnectPrisma } from '../../src/config/prisma';
 import { resetRuntimeCacheForTesting } from '../../src/runtime';
@@ -23,6 +26,33 @@ describe('Vercel Serverless Entry Point & Cross-Origin Cookie Config', () => {
     resetEnvCacheForTesting();
     await disconnectPrisma();
     restoreEnv();
+  });
+
+  it('configures vercel.json with framework: null so only api/index.ts is registered as a serverless function', () => {
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const vercelConfig = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, 'vercel.json'), 'utf8'),
+    ) as {
+      framework: unknown;
+      buildCommand?: string;
+      outputDirectory?: string;
+      functions?: Record<string, unknown>;
+      rewrites?: Array<{ source: string; destination: string }>;
+    };
+
+    expect(vercelConfig.framework).toBeNull();
+    expect(vercelConfig.buildCommand).toBe('npm run build');
+    expect(vercelConfig.outputDirectory).toBe('public');
+    expect(Object.keys(vercelConfig.functions ?? {})).toEqual(['api/index.ts']);
+    expect(vercelConfig.rewrites).toEqual([
+      { source: '/(.*)', destination: '/api/index' },
+    ]);
+
+    const apiFiles = fs.readdirSync(path.join(repoRoot, 'api'));
+    expect(apiFiles).toEqual(['index.ts']);
+    expect(typeof handler).toBe('function');
+    expect('default' in appModule).toBe(false);
+    expect(fs.existsSync(path.join(repoRoot, 'public'))).toBe(true);
   });
 
   it('validates COOKIE_SAME_SITE=none requires COOKIE_SECURE=true', () => {
