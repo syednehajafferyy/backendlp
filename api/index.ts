@@ -2,6 +2,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { EnvValidationError } from '../src/config/env';
 import { getRuntime } from '../src/runtime';
 
+export const config = {
+  maxDuration: 30,
+};
+
 /**
  * Vercel Serverless Function entry point for the LeadPulse Express API.
  * Preserves raw HTTP streams so Stripe webhook signature verification
