@@ -1,0 +1,174 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  AGENT
+}
+
+enum PlanTier {
+  STARTER
+  PRO
+  ENTERPRISE
+}
+
+enum LeadStatus {
+  NEW
+  AUDITED
+  CONTACTED
+  CONVERTED
+}
+
+enum WebhookEventStatus {
+  PENDING
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum CreditTransactionReason {
+  STARTER_GRANT
+  AUDIT_EXECUTION
+  AUDIT_REFUND
+  STRIPE_TOPUP
+  ADMIN_OVERRIDE
+}
+
+model Workspace {
+  id                 String              @id @default(uuid()) @db.Uuid
+  name               String              @db.VarChar(120)
+  slug               String              @unique @db.VarChar(120)
+  auditCredits       Int                 @default(10)
+  planTier           PlanTier            @default(STARTER)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  users              User[]
+  leads              Lead[]
+  auditReports       AuditReport[]
+  webhookEvents      WebhookEvent[]
+  creditTransactions CreditTransaction[]
+}
+
+model User {
+  id                 String              @id @default(uuid()) @db.Uuid
+  workspaceId        String              @db.Uuid
+  name               String              @db.VarChar(120)
+  email              String              @unique @db.VarChar(255)
+  passwordHash       String              @db.VarChar(255)
+  role               UserRole            @default(AGENT)
+  isActive           Boolean             @default(true)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  workspace          Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  refreshTokens      RefreshToken[]
+  assignedLeads      Lead[]              @relation("AssignedLeads")
+  createdLeads       Lead[]              @relation("CreatedLeads")
+  creditTransactions CreditTransaction[]
+
+  @@index([workspaceId, role])
+}
+
+model RefreshToken {
+  id                String    @id @default(uuid()) @db.Uuid
+  tokenHash         String    @unique @db.VarChar(128)
+  familyId          String    @db.Uuid
+  userId            String    @db.Uuid
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  replacedByTokenId String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([familyId])
+}
+
+model Lead {
+  id           String        @id @default(uuid()) @db.Uuid
+  workspaceId  String        @db.Uuid
+  companyName  String        @db.VarChar(160)
+  domain       String        @db.VarChar(255)
+  contactEmail String        @db.VarChar(255)
+  status       LeadStatus    @default(NEW)
+  score        Int           @default(0)
+  assignedToId String?       @db.Uuid
+  createdById  String        @db.Uuid
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  workspace    Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  assignedTo   User?         @relation("AssignedLeads", fields: [assignedToId], references: [id], onDelete: SetNull)
+  createdBy    User          @relation("CreatedLeads", fields: [createdById], references: [id], onDelete: Restrict)
+  auditReports AuditReport[]
+
+  @@index([status, createdAt])
+  @@index([workspaceId, status, createdAt])
+  @@index([domain])
+  @@index([workspaceId, domain])
+  @@index([assignedToId])
+  @@index([workspaceId, assignedToId])
+}
+
+model AuditReport {
+  id               String    @id @default(uuid()) @db.Uuid
+  leadId           String    @db.Uuid
+  workspaceId      String    @db.Uuid
+  performanceScore Int
+  seoScore         Int
+  sslValid         Boolean
+  httpStatus       Int?
+  responseTimeMs   Int
+  fromCache        Boolean   @default(false)
+  rawPayload       Json      @db.JsonB
+  executedAt       DateTime  @default(now())
+
+  lead             Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  workspace        Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([leadId, executedAt])
+  @@index([workspaceId, executedAt])
+}
+
+model WebhookEvent {
+  id              String             @id @default(uuid()) @db.Uuid
+  workspaceId     String?            @db.Uuid
+  provider        String             @db.VarChar(50)
+  externalEventId String             @unique @db.VarChar(255)
+  eventType       String             @db.VarChar(120)
+  amount          Int                @default(0)
+  currency        String             @default("usd") @db.VarChar(10)
+  creditsAdded    Int                @default(0)
+  status          WebhookEventStatus @default(PENDING)
+  payload         Json               @db.JsonB
+  processedAt     DateTime           @default(now())
+
+  workspace       Workspace?         @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, processedAt])
+}
+
+model CreditTransaction {
+  id          String                  @id @default(uuid()) @db.Uuid
+  workspaceId String                  @db.Uuid
+  userId      String?                 @db.Uuid
+  delta       Int
+  reason      CreditTransactionReason
+  referenceId String?                 @db.VarChar(255)
+  createdAt   DateTime                @default(now())
+
+  workspace   Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User?                   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt])
+}
+

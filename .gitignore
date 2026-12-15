@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Local environment files (never commit secrets)
+.env
+.env.local
+.env.test
+.env.*.local
+!.env.example
+!.env.test.example
+
+# Vercel local metadata
+.vercel
+
+# Test & coverage artifacts
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

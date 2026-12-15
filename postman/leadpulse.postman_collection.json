@@ -1,0 +1,452 @@
+{
+  "info": {
+    "_postman_id": "7f3c8e2a-4b91-4d5e-9a12-leadpulse00001",
+    "name": "LeadPulse SaaS API (v1)",
+    "description": "Complete Postman v2.1 collection for LeadPulse SaaS — B2B Domain Audit, Billing & Automated Outreach Engine. Uses collection variables only (zero embedded secrets or passwords). Set {{userEmail}} and {{userPassword}} before running Login.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:4000", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "userEmail", "value": "admin@leadpulse.local", "type": "string" },
+    { "key": "userPassword", "value": "", "type": "string" },
+    { "key": "workspaceId", "value": "", "type": "string" },
+    { "key": "userId", "value": "", "type": "string" },
+    { "key": "leadId", "value": "", "type": "string" },
+    { "key": "checkoutSessionId", "value": "", "type": "string" },
+    { "key": "stripeSignature", "value": "t=0,v1=REPLACE_WITH_STRIPE_CLI_OR_GENERATED_TEST_SIGNATURE", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "1. System & OpenAPI",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/health",
+            "description": "Returns honest live Redis PING status (ok vs degraded) and integration readiness flags."
+          }
+        },
+        {
+          "name": "OpenAPI 3.0 Spec JSON",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/api/docs.json",
+            "description": "Downloads the complete OpenAPI 3.0.3 JSON specification."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Authentication & Token Rotation",
+      "item": [
+        {
+          "name": "Register Workspace & Admin",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.accessToken) {",
+                  "  pm.collectionVariables.set('accessToken', json.data.accessToken);",
+                  "}",
+                  "if (json && json.data && json.data.workspace && json.data.workspace.id) {",
+                  "  pm.collectionVariables.set('workspaceId', json.data.workspace.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Alex Rivera\",\n  \"email\": \"{{userEmail}}\",\n  \"password\": \"{{userPassword}}\",\n  \"workspaceName\": \"Northstar Digital Agency\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/register",
+            "description": "Creates a new workspace (10 starter credits) + ADMIN user and sets HttpOnly SameSite=Strict lp_refresh_token cookie."
+          }
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.accessToken) {",
+                  "  pm.collectionVariables.set('accessToken', json.data.accessToken);",
+                  "}",
+                  "if (json && json.data && json.data.workspace && json.data.workspace.id) {",
+                  "  pm.collectionVariables.set('workspaceId', json.data.workspace.id);",
+                  "}",
+                  "if (json && json.data && json.data.user && json.data.user.id) {",
+                  "  pm.collectionVariables.set('userId', json.data.user.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{userEmail}}\",\n  \"password\": \"{{userPassword}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "description": "Authenticates user, returns 15m Access JWT, and sets 7d HttpOnly lp_refresh_token cookie."
+          }
+        },
+        {
+          "name": "Refresh Access Token (Rotates Cookie)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.accessToken) {",
+                  "  pm.collectionVariables.set('accessToken', json.data.accessToken);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "description": "Uses Postman cookie jar's HttpOnly lp_refresh_token cookie to rotate tokens atomically. Replaying an old cookie revokes the entire token family (401 TOKEN_REUSE_DETECTED)."
+          }
+        },
+        {
+          "name": "Get Current User & Credits (/me)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/auth/me",
+            "description": "Returns authenticated user profile and workspace credit balance (ADMIN, MANAGER, AGENT)."
+          }
+        },
+        {
+          "name": "Logout (Revoke Refresh Token)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "description": "Revokes active refresh token in PostgreSQL and clears the HttpOnly cookie."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Users & RBAC",
+      "item": [
+        {
+          "name": "List Workspace Users (ADMIN, MANAGER)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/users",
+            "description": "Lists active users within the caller's workspace. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Get Workspace User by ID (ADMIN, MANAGER)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/users/{{userId}}",
+            "description": "Cross-workspace user IDs return 404. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Create Workspace Member (ADMIN Only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Jordan Agent\",\n  \"email\": \"new-agent@agency.example.com\",\n  \"password\": \"{{userPassword}}\",\n  \"role\": \"AGENT\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/users",
+            "description": "Provisions a workspace member (ADMIN, MANAGER, or AGENT). MANAGER and AGENT receive 403."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Leads CRUD, Filtering, Sorting & Pagination",
+      "item": [
+        {
+          "name": "List Leads (Paginated, Filtered, Sorted)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/leads?page=1&limit=10&sortBy=score&sortOrder=desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "leads"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "10" },
+                { "key": "status", "value": "AUDITED", "disabled": true },
+                { "key": "minScore", "value": "50", "disabled": true },
+                { "key": "search", "value": "acme", "disabled": true },
+                { "key": "sortBy", "value": "score" },
+                { "key": "sortOrder", "value": "desc" }
+              ]
+            },
+            "description": "ADMIN/MANAGER see all workspace leads; AGENT sees only assigned leads."
+          }
+        },
+        {
+          "name": "Create Lead (ADMIN, MANAGER)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.id) {",
+                  "  pm.collectionVariables.set('leadId', json.data.id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"companyName\": \"Acme Academy Group\",\n  \"domain\": \"acme-school.org\",\n  \"contactEmail\": \"it-director@acme-school.org\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/leads",
+            "description": "Creates a workspace lead with XSS sanitization and public hostname validation. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Get Lead Detail & Audit History",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}",
+            "description": "Returns lead + up to 10 recent AuditReport snapshots. Cross-workspace returns 404; unassigned AGENT receives 403."
+          }
+        },
+        {
+          "name": "Update Lead (ADMIN, MANAGER)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"CONVERTED\",\n  \"assignedToId\": \"{{userId}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}",
+            "description": "Updates lead fields or assignment within workspace. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Delete Lead (ADMIN Only)",
+          "request": {
+            "method": "DELETE",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}",
+            "description": "Deletes lead and cascades AuditReports (204). MANAGER and AGENT receive 403."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Domain Audits (Single & Bulk)",
+      "item": [
+        {
+          "name": "Run Single Domain Audit (24h Redis Cached)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}/run-audit",
+            "description": "Executes SSRF-safe SSL/HTTP + PageSpeed v5 audit, caches under audit:domain:{hostname} for 24h, charges 1 credit on live run (0 on warm cache hit), refunds on 502."
+          }
+        },
+        {
+          "name": "Run Single Domain Audit (Force Refresh — ADMIN, MANAGER)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}/run-audit?forceRefresh=true",
+            "description": "Bypasses 24h Redis cache and refreshes stored payload. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Run Bulk Domain Audit (ADMIN, MANAGER)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"leadIds\": [\"{{leadId}}\"],\n  \"forceRefresh\": false\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/leads/bulk-audit",
+            "description": "Audits 1-10 lead UUIDs with bounded concurrency (3) and per-lead partial-failure reporting. AGENT receives 403."
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Automated Outreach Email",
+      "item": [
+        {
+          "name": "Send Branded HTML Audit Email",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"customMessage\": \"We prepared a quick performance and SSL review for your website.\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/leads/{{leadId}}/send-email",
+            "description": "Sends escaped HTML audit report via SMTP and transitions lead to CONTACTED. Requires existing audit (400 otherwise)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Billing & ADMIN Console",
+      "item": [
+        {
+          "name": "Get Billing Summary & Credit Packs (ADMIN, MANAGER)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/billing/summary",
+            "description": "Returns workspace auditCredits, planTier, Stripe config status, and server-authoritative credit pack catalog. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Create Stripe Test Checkout Session (ADMIN, MANAGER)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.sessionId) {",
+                  "  pm.collectionVariables.set('checkoutSessionId', json.data.sessionId);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"packId\": \"GROWTH_200\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/billing/checkout",
+            "description": "Initiates Stripe Test Mode Checkout for STARTER_50, GROWTH_200, or AGENCY_500. AGENT receives 403."
+          }
+        },
+        {
+          "name": "Get Checkout Session Status (ADMIN, MANAGER)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/billing/checkout/{{checkoutSessionId}}",
+            "description": "Read-only ownership-validated checkout status check (404 cross-workspace). Never grants credits."
+          }
+        },
+        {
+          "name": "List Webhook Audit Logs (ADMIN Only)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/billing/webhooks?page=1&limit=20",
+            "description": "Paginated Stripe WebhookEvent audit log for workspace. MANAGER and AGENT receive 403."
+          }
+        },
+        {
+          "name": "List Credit Transactions Ledger (ADMIN Only)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+            "url": "{{baseUrl}}/api/v1/billing/transactions?page=1&limit=20",
+            "description": "Paginated workspace CreditTransaction history. MANAGER and AGENT receive 403."
+          }
+        },
+        {
+          "name": "Override Workspace Quota (ADMIN Only)",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"auditCredits\": 250,\n  \"planTier\": \"PRO\",\n  \"reasonNote\": \"Manual quota adjustment\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/billing/quota",
+            "description": "Manually sets workspace auditCredits and logs ADMIN_OVERRIDE transaction. MANAGER and AGENT receive 403."
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. Stripe Webhook (Raw Body + HMAC Signature)",
+      "item": [
+        {
+          "name": "Stripe Test Webhook Receiver",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "stripe-signature", "value": "{{stripeSignature}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id\": \"evt_test_postman_example_001\",\n  \"object\": \"event\",\n  \"type\": \"checkout.session.completed\",\n  \"livemode\": false,\n  \"created\": 1765400000,\n  \"data\": {\n    \"object\": {\n      \"id\": \"cs_test_postman_example_001\",\n      \"object\": \"checkout.session\",\n      \"payment_status\": \"paid\",\n      \"amount_total\": 4900,\n      \"currency\": \"usd\",\n      \"metadata\": {\n        \"workspaceId\": \"{{workspaceId}}\",\n        \"userId\": \"{{userId}}\",\n        \"packId\": \"GROWTH_200\"\n      }\n    }\n  }\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/webhooks/stripe",
+            "description": "Requires raw unmodified JSON body and valid HMAC stripe-signature header generated by Stripe CLI (`stripe listen --forward-to http://127.0.0.1:4000/api/v1/webhooks/stripe`). No JWT header required."
+          }
+        }
+      ]
+    }
+  ]
+}
+
