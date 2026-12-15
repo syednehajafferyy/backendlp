@@ -1,11 +1,17 @@
+import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { DomainHealthProbeResult } from './domainProbe';
+import { logger as defaultLogger } from './logger';
 import type { WebsiteContentSnapshot } from './websiteContent';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 export const DEFAULT_GEMINI_TIMEOUT_MS = 25_000;
 export const DEFAULT_GEMINI_MAX_RETRIES = 1;
 export const DEFAULT_GEMINI_RETRY_BASE_MS = 400;
+
+export const MAX_GEMINI_STRENGTHS = 5;
+export const MIN_GEMINI_FINDINGS = 1;
+export const MAX_GEMINI_FINDINGS = 6;
 
 export const GEMINI_ANALYSIS_DISCLAIMER =
   'AI-generated SEO, content, UX, accessibility, and conversion assessment based strictly on extracted website HTML and independently measured SSL/HTTP signals. Does not include Google PageSpeed/Lighthouse scores or Core Web Vitals.';
@@ -24,18 +30,34 @@ export const geminiFindingSeveritySchema = z.enum(['HIGH', 'MEDIUM', 'LOW']);
 export const geminiAuditFindingSchema = z.object({
   category: geminiFindingCategorySchema,
   severity: geminiFindingSeveritySchema,
-  title: z.string().trim().min(3).max(160),
-  evidence: z.string().trim().min(3).max(400),
-  explanation: z.string().trim().min(5).max(500),
-  recommendation: z.string().trim().min(3).max(400),
+  title: z.string().trim().min(3).max(240),
+  evidence: z.string().trim().min(3).max(800),
+  explanation: z.string().trim().min(5).max(1000),
+  recommendation: z.string().trim().min(3).max(800),
+});
+
+/**
+ * Validates every individual field, required key, enum, and prose ceiling
+ * before priority-preserving array capping so invalid enums or malformed
+ * overflow items are never silently ignored.
+ */
+const geminiRawModelOutputSchema = z.object({
+  summary: z.string().trim().min(10).max(1500),
+  businessContext: z.string().trim().min(3).max(800),
+  strengths: z.array(z.string().trim().min(3).max(500)),
+  findings: z.array(geminiAuditFindingSchema).min(MIN_GEMINI_FINDINGS),
+  outreachAngle: z.string().trim().min(10).max(1000),
 });
 
 export const geminiModelOutputSchema = z.object({
-  summary: z.string().trim().min(10).max(1000),
-  businessContext: z.string().trim().min(3).max(400),
-  strengths: z.array(z.string().trim().min(3).max(300)).max(5),
-  findings: z.array(geminiAuditFindingSchema).min(1).max(6),
-  outreachAngle: z.string().trim().min(10).max(500),
+  summary: z.string().trim().min(10).max(1500),
+  businessContext: z.string().trim().min(3).max(800),
+  strengths: z.array(z.string().trim().min(3).max(500)).max(MAX_GEMINI_STRENGTHS),
+  findings: z
+    .array(geminiAuditFindingSchema)
+    .min(MIN_GEMINI_FINDINGS)
+    .max(MAX_GEMINI_FINDINGS),
+  outreachAngle: z.string().trim().min(10).max(1000),
 });
 
 export const geminiAnalysisStatusSchema = z.enum([
@@ -75,6 +97,7 @@ export interface GeminiClientOptions {
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
   readonly retryBaseDelayMs?: number;
+  readonly logger?: Logger;
   readonly fetchImpl?: typeof fetch;
   readonly sleepImpl?: (ms: number) => Promise<void>;
 }
@@ -87,10 +110,13 @@ const GEMINI_RESPONSE_SCHEMA = {
     businessContext: { type: 'STRING' },
     strengths: {
       type: 'ARRAY',
+      maxItems: MAX_GEMINI_STRENGTHS,
       items: { type: 'STRING' },
     },
     findings: {
       type: 'ARRAY',
+      minItems: MIN_GEMINI_FINDINGS,
+      maxItems: MAX_GEMINI_FINDINGS,
       items: {
         type: 'OBJECT',
         required: [
@@ -130,8 +156,69 @@ const SYSTEM_INSTRUCTION = [
   '4. NEVER invent, estimate, or reference Google Lighthouse scores, PageSpeed scores, or Core Web Vitals (FCP/LCP/CLS/TBT).',
   '5. If the fetched page appears to be a hosting error, parked domain, or placeholder page, state that honestly and directly.',
   '6. Craft a personalized B2B outreachAngle grounded strictly in the observed findings.',
-  '7. Return valid JSON matching the requested schema with no markdown code fences.',
+  `7. Return between ${MIN_GEMINI_FINDINGS} and ${MAX_GEMINI_FINDINGS} highest-priority findings ordered by severity (HIGH first, then MEDIUM, then LOW) and at most ${MAX_GEMINI_STRENGTHS} concise strengths.`,
+  '8. Keep all text fields concise and well within schema limits (summary <= 1500 chars; businessContext <= 800 chars; outreachAngle <= 1000 chars; title <= 240 chars; evidence/recommendation <= 800 chars; explanation <= 1000 chars; each strength <= 500 chars).',
+  '9. Return valid JSON matching the requested schema with no markdown code fences.',
 ].join('\n');
+
+const SEVERITY_PRIORITY: Readonly<Record<GeminiAuditFinding['severity'], number>> = {
+  HIGH: 0,
+  MEDIUM: 1,
+  LOW: 2,
+};
+
+/**
+ * Retains the highest-priority findings (HIGH -> MEDIUM -> LOW, preserving relative
+ * order within the same severity tier) when Gemini returns more than MAX_GEMINI_FINDINGS
+ * valid findings. Never fabricates missing findings.
+ */
+function selectHighestPriorityFindings(
+  findings: ReadonlyArray<GeminiAuditFinding>,
+): GeminiAuditFinding[] {
+  if (findings.length <= MAX_GEMINI_FINDINGS) {
+    return [...findings];
+  }
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((a, b) => {
+      const priorityDiff =
+        SEVERITY_PRIORITY[a.finding.severity] - SEVERITY_PRIORITY[b.finding.severity];
+      return priorityDiff !== 0 ? priorityDiff : a.index - b.index;
+    })
+    .slice(0, MAX_GEMINI_FINDINGS)
+    .map((entry) => entry.finding);
+}
+
+interface SafeZodValidationIssue {
+  readonly path: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+function toSafeZodIssues(error: z.ZodError): SafeZodValidationIssue[] {
+  return error.issues.slice(0, 6).map((issue) => ({
+    path: issue.path.length > 0 ? issue.path.join('.') : 'root',
+    code: issue.code,
+    message: issue.message,
+  }));
+}
+
+function formatSafeValidationError(
+  issues: ReadonlyArray<SafeZodValidationIssue>,
+  apiKey: string,
+): string {
+  const summary = issues
+    .slice(0, 3)
+    .map((issue) => `${issue.path}: ${issue.message}`)
+    .join('; ');
+  if (!summary) {
+    return 'Gemini response failed structured output schema validation';
+  }
+  return sanitizeMessage(
+    `Gemini response failed structured output schema validation (${summary})`,
+    apiKey,
+  );
+}
 
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -336,6 +423,7 @@ export async function analyzeWebsiteWithGemini(
   const timeoutMs = options.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS;
   const maxRetries = options.maxRetries ?? DEFAULT_GEMINI_MAX_RETRIES;
   const retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_GEMINI_RETRY_BASE_MS;
+  const log = options.logger ?? defaultLogger;
   const fetchFn = options.fetchImpl ?? fetch;
   const sleep = options.sleepImpl ?? defaultSleep;
 
@@ -432,14 +520,56 @@ export async function analyzeWebsiteWithGemini(
         });
       }
 
-      const validatedOutput = geminiModelOutputSchema.safeParse(parsedModelJson);
-      if (!validatedOutput.success) {
+      const rawValidated = geminiRawModelOutputSchema.safeParse(parsedModelJson);
+      if (!rawValidated.success) {
+        const safeIssues = toSafeZodIssues(rawValidated.error);
+        log.warn(
+          {
+            model,
+            hostname: input.hostname,
+            issueCount: rawValidated.error.issues.length,
+            issues: safeIssues,
+          },
+          'Gemini structured output failed Zod schema validation',
+        );
         return buildNonCompletedAnalysis({
           status: 'FAILED',
           model,
-          error: 'Gemini response failed structured output schema validation',
+          error: formatSafeValidationError(safeIssues, apiKey),
         });
       }
+
+      const rawData = rawValidated.data;
+      if (rawData.findings.length > MAX_GEMINI_FINDINGS) {
+        log.warn(
+          {
+            model,
+            hostname: input.hostname,
+            originalCount: rawData.findings.length,
+            retainedCount: MAX_GEMINI_FINDINGS,
+          },
+          'Gemini returned more findings than max limit; retaining highest-priority findings',
+        );
+      }
+      if (rawData.strengths.length > MAX_GEMINI_STRENGTHS) {
+        log.warn(
+          {
+            model,
+            hostname: input.hostname,
+            originalCount: rawData.strengths.length,
+            retainedCount: MAX_GEMINI_STRENGTHS,
+          },
+          'Gemini returned more strengths than max limit; retaining first allowed strengths',
+        );
+      }
+
+      const boundedOutput = geminiModelOutputSchema.parse({
+        summary: rawData.summary,
+        businessContext: rawData.businessContext,
+        strengths: rawData.strengths.slice(0, MAX_GEMINI_STRENGTHS),
+        findings: selectHighestPriorityFindings(rawData.findings),
+        outreachAngle: rawData.outreachAngle,
+      });
 
       return {
         status: 'COMPLETED',
@@ -448,11 +578,11 @@ export async function analyzeWebsiteWithGemini(
         source: 'GEMINI_PRIMARY_AUDIT',
         disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
         analyzedAt: new Date().toISOString(),
-        summary: validatedOutput.data.summary,
-        businessContext: validatedOutput.data.businessContext,
-        strengths: validatedOutput.data.strengths,
-        findings: validatedOutput.data.findings,
-        outreachAngle: validatedOutput.data.outreachAngle,
+        summary: boundedOutput.summary,
+        businessContext: boundedOutput.businessContext,
+        strengths: boundedOutput.strengths,
+        findings: boundedOutput.findings,
+        outreachAngle: boundedOutput.outreachAngle,
         error: null,
       };
     } catch (err: unknown) {

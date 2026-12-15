@@ -1,10 +1,15 @@
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import type { DomainHealthProbeResult } from '../../src/utils/domainProbe';
 import {
   analyzeWebsiteWithGemini,
   GEMINI_ANALYSIS_DISCLAIMER,
+  MAX_GEMINI_FINDINGS,
+  MAX_GEMINI_STRENGTHS,
+  type GeminiAuditFinding,
   type GeminiAuditInput,
 } from '../../src/utils/geminiAudit';
+import { createLogger } from '../../src/utils/logger';
 import type { WebsiteContentSnapshot } from '../../src/utils/websiteContent';
 
 const baseProbe: DomainHealthProbeResult = {
@@ -142,6 +147,26 @@ describe('analyzeWebsiteWithGemini', () => {
       const headers = init?.headers as Record<string, string>;
       expect(headers['x-goog-api-key']).toBe(secretKey);
 
+      const parsedRequest = JSON.parse(String(init?.body)) as {
+        generationConfig?: {
+          responseSchema?: {
+            properties?: {
+              strengths?: { maxItems?: number };
+              findings?: { minItems?: number; maxItems?: number };
+            };
+          };
+        };
+      };
+      expect(parsedRequest.generationConfig?.responseSchema?.properties?.strengths?.maxItems).toBe(
+        MAX_GEMINI_STRENGTHS,
+      );
+      expect(parsedRequest.generationConfig?.responseSchema?.properties?.findings?.minItems).toBe(
+        1,
+      );
+      expect(parsedRequest.generationConfig?.responseSchema?.properties?.findings?.maxItems).toBe(
+        MAX_GEMINI_FINDINGS,
+      );
+
       return new Response(
         JSON.stringify({
           candidates: [
@@ -260,5 +285,172 @@ describe('analyzeWebsiteWithGemini', () => {
     });
     expect(res2.status).toBe('FAILED');
     expect(res2.error).toContain('schema validation');
+    expect(res2.error).toContain('summary');
+  });
+
+  it('accepts maximum allowed findings (6), maximum strengths (5), and realistic longer prose', async () => {
+    const categories: ReadonlyArray<GeminiAuditFinding['category']> = [
+      'SEO',
+      'CONTENT',
+      'UX',
+      'ACCESSIBILITY',
+      'CONVERSION',
+      'TRUST_SECURITY',
+    ];
+    const maxPayload = {
+      summary: 'A'.repeat(1350),
+      businessContext: 'B'.repeat(720),
+      strengths: Array.from({ length: MAX_GEMINI_STRENGTHS }, (_, i) => `Strength ${i + 1}: ${'S'.repeat(420)}`),
+      findings: categories.map((category, idx) => ({
+        category,
+        severity: idx < 2 ? 'HIGH' : idx < 4 ? 'MEDIUM' : 'LOW',
+        title: `Finding ${idx + 1}: ${'T'.repeat(180)}`,
+        evidence: `Observed evidence ${idx + 1}: ${'E'.repeat(650)}`,
+        explanation: `Impact explanation ${idx + 1}: ${'X'.repeat(850)}`,
+        recommendation: `Actionable recommendation ${idx + 1}: ${'R'.repeat(650)}`,
+      })),
+      outreachAngle: 'O'.repeat(880),
+    };
+
+    const fetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(maxPayload) }] } }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await analyzeWebsiteWithGemini(makeInput(), {
+      apiKey: 'fake-key',
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    expect(result.status).toBe('COMPLETED');
+    expect(result.findings).toHaveLength(MAX_GEMINI_FINDINGS);
+    expect(result.strengths).toHaveLength(MAX_GEMINI_STRENGTHS);
+    expect(result.outreachAngle).toHaveLength(880);
+    expect(result.summary).toHaveLength(1350);
+  });
+
+  it('retains the 6 highest-priority findings and first 5 strengths when Gemini overflows array counts', async () => {
+    const overflowPayload = {
+      ...validModelPayload,
+      strengths: ['Str 1', 'Str 2', 'Str 3', 'Str 4', 'Str 5', 'Str 6 Extra', 'Str 7 Extra'],
+      findings: [
+        { ...validModelPayload.findings[0], severity: 'LOW', title: 'Low Finding A' },
+        { ...validModelPayload.findings[0], severity: 'MEDIUM', title: 'Medium Finding A' },
+        { ...validModelPayload.findings[0], severity: 'HIGH', title: 'High Finding A' },
+        { ...validModelPayload.findings[0], severity: 'LOW', title: 'Low Finding B' },
+        { ...validModelPayload.findings[0], severity: 'HIGH', title: 'High Finding B' },
+        { ...validModelPayload.findings[0], severity: 'MEDIUM', title: 'Medium Finding B' },
+        { ...validModelPayload.findings[0], severity: 'HIGH', title: 'High Finding C' },
+        { ...validModelPayload.findings[0], severity: 'LOW', title: 'Low Finding C' },
+      ],
+    };
+
+    const fetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(overflowPayload) }] } }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await analyzeWebsiteWithGemini(makeInput(), {
+      apiKey: 'fake-key',
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    expect(result.status).toBe('COMPLETED');
+    expect(result.strengths).toEqual(['Str 1', 'Str 2', 'Str 3', 'Str 4', 'Str 5']);
+    expect(result.findings).toHaveLength(MAX_GEMINI_FINDINGS);
+    // All 3 HIGH, both MEDIUM, and the first LOW retained in priority order; 2 excess LOW dropped
+    expect(result.findings.map((f) => f.title)).toEqual([
+      'High Finding A',
+      'High Finding B',
+      'High Finding C',
+      'Medium Finding A',
+      'Medium Finding B',
+      'Low Finding A',
+    ]);
+  });
+
+  it('rejects invalid enums, missing required fields, and over-ceiling strings while logging only safe Zod paths', async () => {
+    const secretKey = 'super-secret-gemini-api-key-999';
+    const rawSensitiveMarker = 'RAW_PROPRIETARY_BODY_SHOULD_NOT_BE_LOGGED';
+
+    const captureLogs = async (payload: unknown) => {
+      const chunks: string[] = [];
+      const stream = new PassThrough();
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk.toString('utf8')));
+      const testLogger = createLogger({ level: 'warn', destination: stream });
+
+      const fetchSpy = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+          }),
+          { status: 200 },
+        ),
+      );
+
+      const res = await analyzeWebsiteWithGemini(makeInput(), {
+        apiKey: secretKey,
+        logger: testLogger,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      });
+
+      return { res, logs: chunks.join('') };
+    };
+
+    // 1. Invalid category & severity enums
+    const invalidEnum = await captureLogs({
+      ...validModelPayload,
+      summary: `${validModelPayload.summary} ${rawSensitiveMarker}`,
+      findings: [
+        {
+          ...validModelPayload.findings[0],
+          category: 'PERFORMANCE',
+          severity: 'CRITICAL',
+        },
+      ],
+    });
+    expect(invalidEnum.res.status).toBe('FAILED');
+    expect(invalidEnum.res.error).toContain('findings.0.category');
+    expect(invalidEnum.logs).toContain('findings.0.category');
+    expect(invalidEnum.logs).not.toContain(secretKey);
+    expect(invalidEnum.logs).not.toContain(rawSensitiveMarker);
+
+    // 2. Missing required fields (outreachAngle & finding.explanation)
+    const missingRequired = await captureLogs({
+      summary: validModelPayload.summary,
+      businessContext: validModelPayload.businessContext,
+      strengths: validModelPayload.strengths,
+      findings: [
+        {
+          category: 'SEO',
+          severity: 'HIGH',
+          title: 'Missing meta tags',
+          evidence: 'metaDescription is null',
+          recommendation: 'Add a meta description',
+        },
+      ],
+    });
+    expect(missingRequired.res.status).toBe('FAILED');
+    expect(missingRequired.res.error).toContain('findings.0.explanation');
+    expect(missingRequired.logs).toContain('outreachAngle');
+
+    // 3. String exceeding raised ceiling (> 1000 chars outreachAngle)
+    const overCeiling = await captureLogs({
+      ...validModelPayload,
+      outreachAngle: `${rawSensitiveMarker}${'X'.repeat(1020)}`,
+    });
+    expect(overCeiling.res.status).toBe('FAILED');
+    expect(overCeiling.res.error).toContain('outreachAngle');
+    expect(overCeiling.logs).toContain('outreachAngle');
+    expect(overCeiling.logs).not.toContain(secretKey);
+    expect(overCeiling.logs).not.toContain(rawSensitiveMarker);
   });
 });
