@@ -38,6 +38,7 @@ export interface AuditEngineOverrides {
   readonly domainProbe?: AuditEngineDependencies['domainProbe'];
   readonly pageSpeedClient?: AuditEngineDependencies['pageSpeedClient'];
   readonly websiteSnapshotFetcher?: AuditEngineDependencies['websiteSnapshotFetcher'];
+  readonly browserRenderer?: AuditEngineDependencies['browserRenderer'];
   readonly geminiAnalyzer?: AuditEngineDependencies['geminiAnalyzer'];
 }
 
@@ -96,6 +97,7 @@ export function createV1Routers(deps: ApiV1RouterDependencies): ApiV1Routers {
     domainProbe: deps.auditOverrides?.domainProbe,
     pageSpeedClient: deps.auditOverrides?.pageSpeedClient,
     websiteSnapshotFetcher: deps.auditOverrides?.websiteSnapshotFetcher,
+    browserRenderer: deps.auditOverrides?.browserRenderer,
     geminiAnalyzer: deps.auditOverrides?.geminiAnalyzer,
   });
   const mailService = createMailService({

@@ -15,6 +15,11 @@ import {
 import type { AuthenticatedUser } from '../types/express';
 import { ApiError } from '../utils/ApiError';
 import {
+  createBrowserRenderer,
+  enhanceSnapshotWithBrowserFallback,
+  type BrowserRenderFn,
+} from '../utils/browserRenderer';
+import {
   probeDomainHealth,
   type DomainHealthProbeResult,
 } from '../utils/domainProbe';
@@ -93,6 +98,7 @@ export interface AuditEngineDependencies {
     target: ValidatedResolvedHost,
     protocol?: 'https' | 'http',
   ) => Promise<WebsiteContentSnapshot>;
+  readonly browserRenderer?: BrowserRenderFn | null;
   readonly geminiAnalyzer?: (
     input: GeminiAuditInput,
   ) => Promise<GeminiAuditAnalysis>;
@@ -167,6 +173,14 @@ function serializeContentSnapshot(
   if (snapshot.jsRenderedShell !== undefined) result.jsRenderedShell = snapshot.jsRenderedShell;
   if (snapshot.domInspectable !== undefined) result.domInspectable = snapshot.domInspectable;
   if (snapshot.extractionQuality !== undefined) result.extractionQuality = snapshot.extractionQuality;
+  if (snapshot.extractionSource !== undefined) result.extractionSource = snapshot.extractionSource;
+  if (snapshot.browserFallbackAttempted !== undefined) {
+    result.browserFallbackAttempted = snapshot.browserFallbackAttempted;
+  }
+  if (snapshot.browserFallbackUsed !== undefined) {
+    result.browserFallbackUsed = snapshot.browserFallbackUsed;
+  }
+  if (snapshot.browserProvider !== undefined) result.browserProvider = snapshot.browserProvider;
   if (snapshot.extractionWarnings !== undefined) {
     result.extractionWarnings = [...snapshot.extractionWarnings];
   }
@@ -233,6 +247,21 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
         protocol,
         dnsLookup,
       }));
+  const browserRenderer: BrowserRenderFn | null =
+    deps.browserRenderer !== undefined
+      ? deps.browserRenderer
+      : env.BROWSER_RENDER_ENABLED
+        ? createBrowserRenderer({
+            enabled: env.BROWSER_RENDER_ENABLED,
+            timeoutMs: env.BROWSER_RENDER_TIMEOUT_MS,
+            cloudflareAccountId: env.CLOUDFLARE_ACCOUNT_ID,
+            cloudflareApiToken: env.CLOUDFLARE_API_TOKEN,
+            browserWsEndpoint: env.BROWSER_WS_ENDPOINT,
+            executablePath: env.PLAYWRIGHT_EXECUTABLE_PATH,
+            allowLocalSystemBrowser: env.NODE_ENV === 'development',
+            dnsLookup,
+          })
+        : null;
   const geminiAnalyzer =
     deps.geminiAnalyzer ??
     ((input: GeminiAuditInput) =>
@@ -345,8 +374,9 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
       const probeResult = await domainProbe(params.validatedHost);
       const targetProtocol: 'https' | 'http' = probeResult.sslValid ? 'https' : 'http';
 
-      // 2. Fetch real target HTML and extract headings, metadata, links, images, forms & visible text
-      const snapshot = await websiteSnapshotFetcher(params.validatedHost, targetProtocol);
+      // 2. Stage 1 HTTP extraction + Stage 2 browser-rendering fallback for JS-rendered/under-rendered pages
+      const httpSnapshot = await websiteSnapshotFetcher(params.validatedHost, targetProtocol);
+      const snapshot = await enhanceSnapshotWithBrowserFallback(httpSnapshot, browserRenderer);
 
       if (!snapshot.sufficientContent) {
         if (snapshot.fetchError || snapshot.httpStatus === null) {

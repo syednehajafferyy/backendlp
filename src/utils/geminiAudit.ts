@@ -155,7 +155,7 @@ const SYSTEM_INSTRUCTION = [
   '3. Include a clear explanation of business/user impact and a concrete, actionable recommendation for each finding.',
   '4. NEVER invent, estimate, or reference Google Lighthouse scores, PageSpeed scores, or Core Web Vitals (FCP/LCP/CLS/TBT). If performance metrics require Lighthouse/PageSpeed, note them as unavailable rather than inventing figures.',
   '5. NEVER claim an element (such as H1-H6 headings, links, images, alt text, forms, or copy) is missing when extractionQuality indicates domInspectable is false, truncated is true, or the element is listed in uninspectableElements or marked NOT_INSPECTABLE. Clearly distinguish confirmed issues from elements that could not be inspected (e.g., due to client-side JavaScript rendering or HTML truncation).',
-  '6. If the fetched page appears to be a client-side JavaScript SPA shell (jsRenderedShell=true), evaluate only the verified head metadata, SSL/HTTP measurements, and the SEO/crawlability implications of client-side rendering without falsely claiming body headings, images, or links do not exist.',
+  '6. If the fetched page appears to be a client-side JavaScript SPA shell (jsRenderedShell=true and domInspectable=false), evaluate only the verified head metadata, SSL/HTTP measurements, and the SEO/crawlability implications of client-side rendering without falsely claiming body headings, images, or links do not exist. If extractionSource is BROWSER_RENDERED (extractionQuality=RENDERED_DOM), the body DOM metrics WERE extracted after JavaScript execution — evaluate those verified rendered signals accurately while noting the site relies on client-side rendering.',
   '7. If the fetched page appears to be a hosting error, parked domain, or placeholder page, state that honestly and directly.',
   '8. Craft a personalized B2B outreachAngle grounded strictly in confirmed findings.',
   `9. Return between ${MIN_GEMINI_FINDINGS} and ${MAX_GEMINI_FINDINGS} highest-priority findings ordered by severity (HIGH first, then MEDIUM, then LOW) and at most ${MAX_GEMINI_STRENGTHS} concise strengths.`,
@@ -280,6 +280,8 @@ function buildUserPromptPayload(input: GeminiAuditInput): string {
   const domInspectable = input.snapshot.domInspectable !== false;
   const extractionQuality = {
     status: input.snapshot.extractionQuality ?? 'COMPLETE_HTML',
+    extractionSource: input.snapshot.extractionSource ?? 'HTTP_STATIC',
+    browserFallbackUsed: input.snapshot.browserFallbackUsed ?? false,
     decodedOk: input.snapshot.decodedOk !== false,
     htmlDetected: input.snapshot.htmlDetected !== false,
     truncated: input.snapshot.truncated ?? false,

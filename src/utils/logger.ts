@@ -20,6 +20,8 @@ export const REDACT_PATHS: ReadonlyArray<string> = [
   'smtpPass',
   'pageSpeedApiKey',
   'geminiApiKey',
+  'cloudflareApiToken',
+  'browserWsEndpoint',
   'headers["x-goog-api-key"]',
   'req.headers["x-goog-api-key"]',
   '*.password',
@@ -34,6 +36,8 @@ export const REDACT_PATHS: ReadonlyArray<string> = [
   '*.smtpPass',
   '*.pageSpeedApiKey',
   '*.geminiApiKey',
+  '*.cloudflareApiToken',
+  '*.browserWsEndpoint',
 ];
 
 export interface CreateLoggerConfig {

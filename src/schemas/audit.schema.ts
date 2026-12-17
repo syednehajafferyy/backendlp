@@ -37,6 +37,7 @@ export const bulkAuditBodySchema = z
 
 export const extractionQualityStatusSchema = z.enum([
   'COMPLETE_HTML',
+  'RENDERED_DOM',
   'PARTIAL_HTML',
   'JS_RENDERED_SHELL',
   'BOT_BLOCKED',
@@ -44,6 +45,8 @@ export const extractionQualityStatusSchema = z.enum([
   'NON_HTML',
   'UNREACHABLE',
 ]);
+
+export const extractionSourceSchema = z.enum(['HTTP_STATIC', 'BROWSER_RENDERED']);
 
 export const websiteContentSummarySchema = z.object({
   finalUrl: z.string(),
@@ -85,6 +88,10 @@ export const websiteContentSummarySchema = z.object({
   jsRenderedShell: z.boolean().optional(),
   domInspectable: z.boolean().optional(),
   extractionQuality: extractionQualityStatusSchema.optional(),
+  extractionSource: extractionSourceSchema.optional(),
+  browserFallbackAttempted: z.boolean().optional(),
+  browserFallbackUsed: z.boolean().optional(),
+  browserProvider: z.string().nullable().optional(),
   extractionWarnings: z.array(z.string()).readonly().optional(),
   uninspectableElements: z.array(z.string()).readonly().optional(),
 });

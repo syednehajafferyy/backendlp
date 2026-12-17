@@ -3,6 +3,7 @@ import https from 'node:https';
 import type { LookupFunction } from 'node:net';
 import type { Transform } from 'node:stream';
 import zlib from 'node:zlib';
+import * as cheerio from 'cheerio';
 import { ApiError } from './ApiError';
 import {
   defaultDnsLookup,
@@ -23,12 +24,15 @@ const REDIRECT_STATUS_CODES = new Set<number>([301, 302, 303, 307, 308]);
 
 export type ExtractionQualityStatus =
   | 'COMPLETE_HTML'
+  | 'RENDERED_DOM'
   | 'PARTIAL_HTML'
   | 'JS_RENDERED_SHELL'
   | 'BOT_BLOCKED'
   | 'DECODE_FAILED'
   | 'NON_HTML'
   | 'UNREACHABLE';
+
+export type ExtractionSource = 'HTTP_STATIC' | 'BROWSER_RENDERED';
 
 export interface WebsiteContentSummary {
   readonly finalUrl: string;
@@ -70,6 +74,10 @@ export interface WebsiteContentSummary {
   readonly jsRenderedShell?: boolean;
   readonly domInspectable?: boolean;
   readonly extractionQuality?: ExtractionQualityStatus;
+  readonly extractionSource?: ExtractionSource;
+  readonly browserFallbackAttempted?: boolean;
+  readonly browserFallbackUsed?: boolean;
+  readonly browserProvider?: string | null;
   readonly extractionWarnings?: ReadonlyArray<string>;
   readonly uninspectableElements?: ReadonlyArray<string>;
 }
@@ -83,6 +91,9 @@ export interface WebsiteContentSnapshot extends WebsiteContentSummary {
   readonly h6Headings?: ReadonlyArray<string>;
   readonly sampleLinks: ReadonlyArray<string>;
   readonly textExcerpt: string;
+  readonly scriptCount?: number;
+  readonly externalScriptCount?: number;
+  readonly moduleScriptCount?: number;
 }
 
 export interface SingleContentHopResult {
@@ -138,37 +149,13 @@ function createPinnedLookup(resolvedIp: string, family: 4 | 6): LookupFunction {
   };
 }
 
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_match, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ' ';
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ' ';
-    });
-}
-
 function normalizeWhitespace(input: string): string {
-  return decodeHtmlEntities(input).replace(/\s+/g, ' ').trim();
+  return input.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function stripTags(input: string): string {
-  return normalizeWhitespace(input.replace(/<[^>]+>/g, ' '));
-}
-
-export function extractCharsetFromContentType(rawContentType: string | null | undefined): string | null {
+export function extractCharsetFromContentType(
+  rawContentType: string | null | undefined,
+): string | null {
   if (!rawContentType) return null;
   const match = /\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(rawContentType);
   const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim().toLowerCase();
@@ -176,7 +163,6 @@ export function extractCharsetFromContentType(rawContentType: string | null | un
 }
 
 function sniffCharsetFromHtmlPrefix(buffer: Buffer): string | null {
-  // Check UTF-16 BOMs first
   if (buffer.length >= 2) {
     if (buffer[0] === 0xff && buffer[1] === 0xfe) return 'utf-16le';
     if (buffer[0] === 0xfe && buffer[1] === 0xff) return 'utf-16be';
@@ -256,7 +242,6 @@ export function decodeResponseBuffer(
   const encoding = rawEncoding.split(',')[0]?.trim() ?? '';
 
   if (encoding === '' || encoding === 'identity') {
-    // Handle misconfigured servers sending gzip bytes without Content-Encoding header
     if (isGzipMagicBuffer(rawBuffer)) {
       try {
         const inflated = zlib.gunzipSync(rawBuffer, { maxOutputLength: maxDecompressedBytes });
@@ -344,7 +329,6 @@ function looksLikeBinaryOrCorruptText(text: string): {
     return { corrupt: false, reason: null };
   }
 
-  // Detect raw gzip magic characters decoded as text
   if (text.startsWith('\u001f\uFFFD') || text.startsWith('\u001f\x8b')) {
     return {
       corrupt: true,
@@ -401,145 +385,6 @@ function hasRecognizableHtmlMarkup(html: string): boolean {
   );
 }
 
-function stripNonContentMarkup(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|template|svg|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-}
-
-function extractMetaAttribute(html: string, namePattern: RegExp): string | null {
-  const metaTagRegex = /<meta\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = metaTagRegex.exec(html)) !== null) {
-    const tag = match[0];
-    const nameMatch = /\b(?:name|property)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(tag);
-    const attrName = nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '';
-    if (!namePattern.test(attrName)) {
-      continue;
-    }
-    const contentMatch = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(tag);
-    const content = contentMatch?.[1] ?? contentMatch?.[2] ?? contentMatch?.[3] ?? '';
-    const cleaned = normalizeWhitespace(content);
-    if (cleaned.length > 0) {
-      return cleaned.slice(0, 500);
-    }
-  }
-  return null;
-}
-
-type HeadingTag = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
-
-function extractHeadings(html: string, tagName: HeadingTag, maxCount: number): string[] {
-  const regex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
-  const results: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(html)) !== null) {
-    const text = stripTags(match[1] ?? '');
-    if (text.length > 0) {
-      results.push(text.slice(0, 200));
-      if (results.length >= maxCount) {
-        break;
-      }
-    }
-  }
-  return results;
-}
-
-function countAllHeadings(html: string, tagName: HeadingTag): number {
-  const regex = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, 'gi');
-  const matches = html.match(regex);
-  return matches ? matches.length : 0;
-}
-
-function analyzeLinks(
-  html: string,
-  baseUrl: string,
-): {
-  readonly linkCount: number;
-  readonly internalLinkCount: number;
-  readonly externalLinkCount: number;
-  readonly hasMailtoLink: boolean;
-  readonly hasTelLink: boolean;
-  readonly sampleLinks: ReadonlyArray<string>;
-} {
-  let baseHostname = '';
-  try {
-    baseHostname = new URL(baseUrl).hostname.toLowerCase();
-  } catch {
-    baseHostname = '';
-  }
-
-  const anchorRegex = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))[^>]*>([\s\S]*?)<\/a>/gi;
-  let linkCount = 0;
-  let internalLinkCount = 0;
-  let externalLinkCount = 0;
-  let hasMailtoLink = false;
-  let hasTelLink = false;
-  const sampleLinks: string[] = [];
-
-  let match: RegExpExecArray | null;
-  while ((match = anchorRegex.exec(html)) !== null) {
-    const href = (match[1] ?? match[2] ?? match[3] ?? '').trim();
-    const label = stripTags(match[4] ?? '').slice(0, 60);
-    if (!href) continue;
-
-    linkCount += 1;
-    const lowerHref = href.toLowerCase();
-    if (lowerHref.startsWith('mailto:')) {
-      hasMailtoLink = true;
-    } else if (lowerHref.startsWith('tel:')) {
-      hasTelLink = true;
-    } else if (
-      lowerHref.startsWith('/') ||
-      lowerHref.startsWith('#') ||
-      (!lowerHref.startsWith('http://') && !lowerHref.startsWith('https://'))
-    ) {
-      internalLinkCount += 1;
-    } else {
-      try {
-        const parsedHost = new URL(href).hostname.toLowerCase();
-        if (baseHostname && (parsedHost === baseHostname || parsedHost.endsWith(`.${baseHostname}`))) {
-          internalLinkCount += 1;
-        } else {
-          externalLinkCount += 1;
-        }
-      } catch {
-        externalLinkCount += 1;
-      }
-    }
-
-    if (sampleLinks.length < 15 && !lowerHref.startsWith('javascript:')) {
-      const display = label ? `${label} (${href.slice(0, 80)})` : href.slice(0, 80);
-      sampleLinks.push(display);
-    }
-  }
-
-  return {
-    linkCount,
-    internalLinkCount,
-    externalLinkCount,
-    hasMailtoLink,
-    hasTelLink,
-    sampleLinks,
-  };
-}
-
-function detectContactForm(html: string): boolean {
-  const formRegex = /<form\b[^>]*>[\s\S]*?<\/form>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = formRegex.exec(html)) !== null) {
-    const formHtml = match[0];
-    if (
-      /\btype\s*=\s*["']?email["']?/i.test(formHtml) ||
-      /<textarea\b/i.test(formHtml) ||
-      /\b(?:contact|message|inquiry|quote|demo|consult|phone)\b/i.test(formHtml)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isReadableContentType(contentType: string | null, body: string): boolean {
   if (!contentType) {
     return hasRecognizableHtmlMarkup(body);
@@ -552,14 +397,17 @@ function isReadableContentType(contentType: string | null, body: string): boolea
   );
 }
 
+function isInlineHiddenStyle(styleAttr: string | undefined): boolean {
+  if (!styleAttr) return false;
+  return /\bdisplay\s*:\s*none\b|\bvisibility\s*:\s*hidden\b/i.test(styleAttr);
+}
+
 function detectBotChallengePage(params: {
   readonly title: string | null;
   readonly html: string;
   readonly visibleText: string;
   readonly wordCount: number;
 }): string | null {
-  // Only treat short interstitial responses as bot challenges so long real articles
-  // mentioning "Cloudflare" or "CAPTCHA" are never falsely rejected.
   if (params.wordCount > 220) {
     return null;
   }
@@ -596,21 +444,82 @@ function detectBotChallengePage(params: {
 }
 
 function detectJsRenderedShell(params: {
-  readonly html: string;
+  readonly $: cheerio.CheerioAPI;
   readonly scriptCount: number;
+  readonly externalScriptCount: number;
+  readonly moduleScriptCount: number;
   readonly wordCount: number;
   readonly textExcerptLength: number;
 }): boolean {
-  if (params.wordCount >= MIN_SUFFICIENT_WORDS && params.textExcerptLength >= MIN_SUFFICIENT_TEXT_CHARS) {
+  if (
+    params.wordCount >= MIN_SUFFICIENT_WORDS &&
+    params.textExcerptLength >= MIN_SUFFICIENT_TEXT_CHARS
+  ) {
     return false;
   }
 
-  const hasSpaMountContainer =
-    /\b(?:id\s*=\s*["'](?:root|app|__next|__nuxt|__pws_root__)["']|data-reactroot|data-reactcontainer|__NEXT_DATA__|__NUXT__|ng-version)\b/i.test(
-      params.html,
-    );
+  const { $ } = params;
+  const hasKnownSpaRoot =
+    $(
+      '#root, #app, #__next, #__nuxt, #__pws_root__, [data-reactroot], [data-reactcontainer], [ng-version], [data-v-app], app-root',
+    ).length > 0;
 
-  return hasSpaMountContainer || params.scriptCount >= 3;
+  // Empty single-element body container paired with a script tag (e.g. <div id="main"></div> + <script type="module">)
+  const bodyChildren = $('body').children().not('script, style, noscript, link');
+  const hasEmptyMountContainer =
+    bodyChildren.length > 0 &&
+    bodyChildren.length <= 3 &&
+    normalizeWhitespace(bodyChildren.text()).length === 0 &&
+    params.scriptCount >= 1;
+
+  return (
+    hasKnownSpaRoot ||
+    hasEmptyMountContainer ||
+    params.moduleScriptCount >= 1 ||
+    params.externalScriptCount >= 1 ||
+    params.scriptCount >= 2
+  );
+}
+
+/**
+ * Domain-independent predicate determining whether Stage 2 browser rendering
+ * should be attempted after Stage 1 static HTTP extraction.
+ */
+export function shouldAttemptBrowserFallback(snapshot: WebsiteContentSnapshot): boolean {
+  if (
+    snapshot.fetchError !== null ||
+    snapshot.httpStatus === null ||
+    snapshot.httpStatus < 200 ||
+    snapshot.httpStatus >= 400 ||
+    snapshot.decodedOk === false ||
+    snapshot.htmlDetected === false ||
+    snapshot.botBlocked === true
+  ) {
+    return false;
+  }
+
+  if (snapshot.jsRenderedShell === true || snapshot.domInspectable === false) {
+    return true;
+  }
+
+  const hasActiveScripts =
+    (snapshot.externalScriptCount ?? 0) > 0 ||
+    (snapshot.moduleScriptCount ?? 0) > 0 ||
+    (snapshot.scriptCount ?? 0) >= 2;
+
+  // Trigger browser fallback for under-rendered / JS-enhanced pages whose static HTML
+  // has sparse copy and zero structural headings/links despite loading active scripts.
+  if (
+    hasActiveScripts &&
+    snapshot.wordCount < 60 &&
+    snapshot.h1Count === 0 &&
+    snapshot.h2Count === 0 &&
+    snapshot.linkCount === 0
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function buildEmptySnapshot(params: {
@@ -626,6 +535,7 @@ function buildEmptySnapshot(params: {
   readonly htmlDetected: boolean;
   readonly botBlocked: boolean;
   readonly extractionQuality: ExtractionQualityStatus;
+  readonly extractionSource: ExtractionSource;
   readonly insufficientReason: string;
   readonly fetchError: string | null;
   readonly warnings?: ReadonlyArray<string>;
@@ -679,6 +589,7 @@ function buildEmptySnapshot(params: {
     jsRenderedShell: false,
     domInspectable: false,
     extractionQuality: params.extractionQuality,
+    extractionSource: params.extractionSource,
     extractionWarnings: warnings,
     uninspectableElements: [
       'page metadata and title',
@@ -688,13 +599,16 @@ function buildEmptySnapshot(params: {
       'forms and contact pathways',
       'visible body copy',
     ],
+    scriptCount: 0,
+    externalScriptCount: 0,
+    moduleScriptCount: 0,
   };
 }
 
 /**
- * Pure deterministic HTML signal extractor for real fetched website markup.
+ * Pure deterministic WHATWG HTML5 DOM signal extractor powered by cheerio/parse5.
  * Validates decoding, HTML structure, bot-protection challenges, and SPA shells
- * before surfacing signals to Gemini. Never executes scripts or fabricates scores.
+ * across arbitrary HTML structures (including malformed markup) without executing scripts.
  */
 export function extractWebsiteContentSignals(params: {
   readonly finalUrl: string;
@@ -709,6 +623,7 @@ export function extractWebsiteContentSignals(params: {
   readonly truncated?: boolean;
   readonly decodedOk?: boolean;
   readonly decodeError?: string | null;
+  readonly extractionSource?: ExtractionSource;
 }): WebsiteContentSnapshot {
   const fetchError = params.fetchError ?? null;
   const html = params.html;
@@ -716,6 +631,7 @@ export function extractWebsiteContentSignals(params: {
   const contentEncoding = params.contentEncoding ?? null;
   const decompressedBytes = params.decompressedBytes ?? Buffer.byteLength(html, 'utf8');
   const truncated = params.truncated ?? false;
+  const extractionSource: ExtractionSource = params.extractionSource ?? 'HTTP_STATIC';
 
   if (fetchError || params.httpStatus === null) {
     return buildEmptySnapshot({
@@ -731,6 +647,7 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected: false,
       botBlocked: false,
       extractionQuality: 'UNREACHABLE',
+      extractionSource,
       insufficientReason: fetchError ?? 'Unable to retrieve website HTML content',
       fetchError,
     });
@@ -750,6 +667,7 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected: false,
       botBlocked: false,
       extractionQuality: 'DECODE_FAILED',
+      extractionSource,
       insufficientReason:
         params.decodeError ??
         'Failed to decompress or decode HTTP response body into readable HTML.',
@@ -772,6 +690,7 @@ export function extractWebsiteContentSignals(params: {
       botBlocked: params.httpStatus === 403 || params.httpStatus === 429,
       extractionQuality:
         params.httpStatus === 403 || params.httpStatus === 429 ? 'BOT_BLOCKED' : 'UNREACHABLE',
+      extractionSource,
       insufficientReason: `Target website returned HTTP ${params.httpStatus}; insufficient live content for AI analysis`,
       fetchError: null,
     });
@@ -791,12 +710,12 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected: false,
       botBlocked: false,
       extractionQuality: 'NON_HTML',
+      extractionSource,
       insufficientReason: `Unsupported content type (${params.contentType ?? 'unknown'}) for AI content analysis`,
       fetchError: null,
     });
   }
 
-  // Detect raw compressed/binary payloads that bypassed content-encoding or failed decoding
   const binaryCheck = looksLikeBinaryOrCorruptText(html);
   if (binaryCheck.corrupt) {
     return buildEmptySnapshot({
@@ -812,9 +731,9 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected: false,
       botBlocked: false,
       extractionQuality: 'DECODE_FAILED',
+      extractionSource,
       insufficientReason:
-        binaryCheck.reason ??
-        'Response body could not be decoded as valid HTML text.',
+        binaryCheck.reason ?? 'Response body could not be decoded as valid HTML text.',
       fetchError: null,
     });
   }
@@ -835,72 +754,219 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected: false,
       botBlocked: false,
       extractionQuality: 'NON_HTML',
+      extractionSource,
       insufficientReason:
         'Response did not contain recognizable HTML markup suitable for DOM inspection.',
       fetchError: null,
     });
   }
 
-  const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, ' ');
-  const scriptCount = (htmlWithoutComments.match(/<script\b/gi) ?? []).length;
+  // Parse using spec-compliant WHATWG HTML5 parser (cheerio/parse5)
+  const $ = cheerio.load(html);
 
-  // Head / document-level metadata extraction (before stripping scripts so JSON-LD is preserved)
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(htmlWithoutComments);
-  const titleRaw = titleMatch?.[1] ? stripTags(titleMatch[1]) : '';
-  const title = titleRaw.length > 0 ? titleRaw.slice(0, 300) : null;
+  // Script telemetry (excluding non-executable JSON/LD data blocks)
+  let scriptCount = 0;
+  let externalScriptCount = 0;
+  let moduleScriptCount = 0;
+  let hasStructuredData = false;
+  $('script').each((_idx, el) => {
+    const typeAttr = ($(el).attr('type') ?? '').trim().toLowerCase();
+    if (typeAttr === 'application/ld+json') {
+      hasStructuredData = true;
+      return;
+    }
+    if (
+      typeAttr !== '' &&
+      typeAttr !== 'module' &&
+      !typeAttr.includes('javascript') &&
+      !typeAttr.includes('ecmascript')
+    ) {
+      return;
+    }
+    scriptCount += 1;
+    if (typeAttr === 'module') {
+      moduleScriptCount += 1;
+    }
+    if (($(el).attr('src') ?? '').trim().length > 0) {
+      externalScriptCount += 1;
+    }
+  });
 
-  const metaDescription = extractMetaAttribute(htmlWithoutComments, /^description$/i);
-  const hasViewportMeta = extractMetaAttribute(htmlWithoutComments, /^viewport$/i) !== null;
-  const hasCanonicalLink =
-    /<link\b[^>]*\brel\s*=\s*(?:"[^"]*\bcanonical\b[^"]*"|'[^']*\bcanonical\b[^']*'|canonical\b)/i.test(
-      htmlWithoutComments,
-    );
-  const hasStructuredData =
-    /<script\b[^>]*\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')/i.test(
-      htmlWithoutComments,
-    );
+  // Document-level <head> metadata (never confuse <svg><title> with document <title>)
+  const headTitleRaw = normalizeWhitespace($('head > title').first().text());
+  const nonSvgTitleRaw =
+    headTitleRaw.length > 0
+      ? headTitleRaw
+      : normalizeWhitespace(
+          $('title')
+            .filter((_idx, el) => $(el).closest('svg').length === 0)
+            .first()
+            .text(),
+        );
+  const title = nonSvgTitleRaw.length > 0 ? nonSvgTitleRaw.slice(0, 300) : null;
 
-  const langMatch = /<html\b[^>]*\blang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(
-    htmlWithoutComments,
-  );
-  const langRaw = (langMatch?.[1] ?? langMatch?.[2] ?? langMatch?.[3] ?? '').trim();
+  let metaDescription: string | null = null;
+  let hasViewportMeta = false;
+  $('meta').each((_idx, el) => {
+    const nameAttr = ($(el).attr('name') ?? $(el).attr('property') ?? '').trim().toLowerCase();
+    const contentAttr = normalizeWhitespace($(el).attr('content') ?? '');
+    if (nameAttr === 'description' && contentAttr.length > 0 && metaDescription === null) {
+      metaDescription = contentAttr.slice(0, 500);
+    }
+    if (nameAttr === 'viewport' && contentAttr.length > 0) {
+      hasViewportMeta = true;
+    }
+  });
+
+  let hasCanonicalLink = false;
+  $('link[rel]').each((_idx, el) => {
+    const relTokens = ($(el).attr('rel') ?? '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (relTokens.includes('canonical')) {
+      hasCanonicalLink = true;
+    }
+  });
+
+  const langRaw = ($('html').first().attr('lang') ?? '').trim();
   const lang = langRaw.length > 0 ? langRaw.slice(0, 32) : null;
 
-  // Isolate body markup and strip non-content blocks (<script>, <style>, <noscript>, <template>, <svg>, <iframe>)
-  // BEFORE counting headings, links, images, forms, and visible words so JS/JSON bundles never pollute DOM counts.
-  const bodyMatch = /<body\b[^>]*>([\s\S]*?)(?:<\/body>|$)/i.exec(htmlWithoutComments);
-  const bodySource = bodyMatch?.[1] ?? htmlWithoutComments;
-  const cleanBodyMarkup = stripNonContentMarkup(bodySource);
-
-  const h1Count = countAllHeadings(cleanBodyMarkup, 'h1');
-  const h2Count = countAllHeadings(cleanBodyMarkup, 'h2');
-  const h3Count = countAllHeadings(cleanBodyMarkup, 'h3');
-  const h4Count = countAllHeadings(cleanBodyMarkup, 'h4');
-  const h5Count = countAllHeadings(cleanBodyMarkup, 'h5');
-  const h6Count = countAllHeadings(cleanBodyMarkup, 'h6');
-  const h1Headings = extractHeadings(cleanBodyMarkup, 'h1', 6);
-  const h2Headings = extractHeadings(cleanBodyMarkup, 'h2', 10);
-  const h3Headings = extractHeadings(cleanBodyMarkup, 'h3', 10);
-  const h4Headings = extractHeadings(cleanBodyMarkup, 'h4', 8);
-  const h5Headings = extractHeadings(cleanBodyMarkup, 'h5', 6);
-  const h6Headings = extractHeadings(cleanBodyMarkup, 'h6', 6);
-
-  const linkMetrics = analyzeLinks(cleanBodyMarkup, params.finalUrl);
-  const formCount = (cleanBodyMarkup.match(/<form\b/gi) ?? []).length;
-  const hasContactForm = detectContactForm(cleanBodyMarkup);
-
-  const imgTags = cleanBodyMarkup.match(/<img\b[^>]*>/gi) ?? [];
-  const imageCount = imgTags.length;
-  let imagesMissingAlt = 0;
-  for (const imgTag of imgTags) {
-    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(imgTag);
-    const altVal = (altMatch?.[1] ?? altMatch?.[2] ?? altMatch?.[3] ?? '').trim();
-    if (!altMatch || altVal.length === 0) {
-      imagesMissingAlt += 1;
+  // Resolve effective base URL (respecting <base href="..."> when present)
+  let effectiveBaseUrl = params.finalUrl;
+  const baseHref = ($('base[href]').first().attr('href') ?? '').trim();
+  if (baseHref.length > 0) {
+    try {
+      effectiveBaseUrl = new URL(baseHref, params.finalUrl).toString();
+    } catch {
+      effectiveBaseUrl = params.finalUrl;
     }
   }
+  let baseHostname = '';
+  try {
+    baseHostname = new URL(effectiveBaseUrl).hostname.toLowerCase();
+  } catch {
+    baseHostname = '';
+  }
 
-  const visibleText = stripTags(cleanBodyMarkup);
+  // Clone body (or root) and strip non-content / hidden elements before DOM metrics & visible text
+  const $clean = cheerio.load($('body').length > 0 ? ($('body').html() ?? '') : html);
+  $clean('script, style, noscript, template, svg, iframe, [hidden], [aria-hidden="true"]').remove();
+  $clean('[style]').each((_idx, el) => {
+    if (isInlineHiddenStyle($clean(el).attr('style'))) {
+      $clean(el).remove();
+    }
+  });
+
+  const extractHeadingGroup = (
+    tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6',
+    maxSamples: number,
+  ): { readonly count: number; readonly samples: string[] } => {
+    const elements = $clean(tag);
+    const samples: string[] = [];
+    elements.each((_idx, el) => {
+      const text = normalizeWhitespace($clean(el).text());
+      if (text.length > 0 && samples.length < maxSamples) {
+        samples.push(text.slice(0, 200));
+      }
+    });
+    return { count: elements.length, samples };
+  };
+
+  const h1 = extractHeadingGroup('h1', 6);
+  const h2 = extractHeadingGroup('h2', 10);
+  const h3 = extractHeadingGroup('h3', 10);
+  const h4 = extractHeadingGroup('h4', 8);
+  const h5 = extractHeadingGroup('h5', 6);
+  const h6 = extractHeadingGroup('h6', 6);
+
+  // Links (using real DOM + URL resolution against effectiveBaseUrl)
+  let linkCount = 0;
+  let internalLinkCount = 0;
+  let externalLinkCount = 0;
+  let hasMailtoLink = false;
+  let hasTelLink = false;
+  const sampleLinks: string[] = [];
+
+  $clean('a[href]').each((_idx, el) => {
+    const href = ($clean(el).attr('href') ?? '').trim();
+    if (!href) return;
+    const lowerHref = href.toLowerCase();
+    if (lowerHref.startsWith('javascript:')) return;
+
+    linkCount += 1;
+    const label = normalizeWhitespace($clean(el).text()).slice(0, 60);
+
+    if (lowerHref.startsWith('mailto:')) {
+      hasMailtoLink = true;
+    } else if (lowerHref.startsWith('tel:')) {
+      hasTelLink = true;
+    } else if (lowerHref.startsWith('#')) {
+      internalLinkCount += 1;
+    } else {
+      try {
+        const resolved = new URL(href, effectiveBaseUrl);
+        const parsedHost = resolved.hostname.toLowerCase();
+        if (
+          baseHostname &&
+          (parsedHost === baseHostname || parsedHost.endsWith(`.${baseHostname}`))
+        ) {
+          internalLinkCount += 1;
+        } else {
+          externalLinkCount += 1;
+        }
+      } catch {
+        internalLinkCount += 1;
+      }
+    }
+
+    if (sampleLinks.length < 15) {
+      sampleLinks.push(label ? `${label} (${href.slice(0, 80)})` : href.slice(0, 80));
+    }
+  });
+
+  // Images & alt attribute accessibility (respecting role="presentation" / role="none")
+  let imageCount = 0;
+  let imagesMissingAlt = 0;
+  $clean('img').each((_idx, el) => {
+    imageCount += 1;
+    const altAttr = $clean(el).attr('alt');
+    const roleAttr = ($clean(el).attr('role') ?? '').trim().toLowerCase();
+    const isExplicitlyDecorative =
+      altAttr !== undefined &&
+      altAttr.trim() === '' &&
+      (roleAttr === 'presentation' || roleAttr === 'none');
+    if (altAttr === undefined || (altAttr.trim().length === 0 && !isExplicitlyDecorative)) {
+      imagesMissingAlt += 1;
+    }
+  });
+
+  // Forms & contact pathways
+  const forms = $clean('form');
+  const formCount = forms.length;
+  let hasContactForm = false;
+  forms.each((_idx, el) => {
+    const formNode = $clean(el);
+    const hasEmailInput = formNode.find('input[type="email"]').length > 0;
+    const hasTextarea = formNode.find('textarea').length > 0;
+    const formMarkup = ($clean.html(el) ?? '').toLowerCase();
+    if (
+      hasEmailInput ||
+      hasTextarea ||
+      /\b(?:contact|message|inquiry|quote|demo|consult|phone)\b/i.test(formMarkup)
+    ) {
+      hasContactForm = true;
+    }
+  });
+
+  // Insert spaces between block/element boundaries before reading visible text so adjacent
+  // tags like `<h1>Hello</h1><p>World</p>` never fuse into `"HelloWorld"`.
+  $clean('p, div, li, h1, h2, h3, h4, h5, h6, br, tr, td, th, section, article, header, footer, nav, a, button, span').each(
+    (_idx, el) => {
+      $clean(el).append(' ');
+    },
+  );
+  const visibleText = normalizeWhitespace($clean.root().text());
   const words = visibleText.length > 0 ? visibleText.split(/\s+/).filter(Boolean) : [];
   const wordCount = words.length;
   const textExcerpt = visibleText.slice(0, MAX_TEXT_EXCERPT_CHARS);
@@ -908,7 +974,7 @@ export function extractWebsiteContentSignals(params: {
   // Bot-protection / challenge interstitial check
   const botChallengeReason = detectBotChallengePage({
     title,
-    html: htmlWithoutComments,
+    html,
     visibleText,
     wordCount,
   });
@@ -926,17 +992,22 @@ export function extractWebsiteContentSignals(params: {
       htmlDetected,
       botBlocked: true,
       extractionQuality: 'BOT_BLOCKED',
+      extractionSource,
       insufficientReason: botChallengeReason,
       fetchError: null,
     });
   }
 
-  const jsRenderedShell = detectJsRenderedShell({
-    html: htmlWithoutComments,
-    scriptCount,
-    wordCount,
-    textExcerptLength: textExcerpt.length,
-  });
+  const jsRenderedShell =
+    extractionSource === 'HTTP_STATIC' &&
+    detectJsRenderedShell({
+      $,
+      scriptCount,
+      externalScriptCount,
+      moduleScriptCount,
+      wordCount,
+      textExcerptLength: textExcerpt.length,
+    });
 
   const warnings: string[] = [];
   const uninspectableElements: string[] = [];
@@ -975,7 +1046,9 @@ export function extractWebsiteContentSignals(params: {
     ? 'JS_RENDERED_SHELL'
     : truncated
       ? 'PARTIAL_HTML'
-      : 'COMPLETE_HTML';
+      : extractionSource === 'BROWSER_RENDERED'
+        ? 'RENDERED_DOM'
+        : 'COMPLETE_HTML';
 
   const domInspectable = !jsRenderedShell;
 
@@ -993,30 +1066,30 @@ export function extractWebsiteContentSignals(params: {
     title,
     metaDescription,
     lang,
-    h1Count,
-    h2Count,
-    h3Count,
-    h4Count,
-    h5Count,
-    h6Count,
-    h1Headings,
-    h2Headings,
-    h3Headings,
-    h4Headings,
-    h5Headings,
-    h6Headings,
-    sampleLinks: linkMetrics.sampleLinks,
+    h1Count: h1.count,
+    h2Count: h2.count,
+    h3Count: h3.count,
+    h4Count: h4.count,
+    h5Count: h5.count,
+    h6Count: h6.count,
+    h1Headings: h1.samples,
+    h2Headings: h2.samples,
+    h3Headings: h3.samples,
+    h4Headings: h4.samples,
+    h5Headings: h5.samples,
+    h6Headings: h6.samples,
+    sampleLinks,
     textExcerpt,
     wordCount,
-    linkCount: linkMetrics.linkCount,
-    internalLinkCount: linkMetrics.internalLinkCount,
-    externalLinkCount: linkMetrics.externalLinkCount,
+    linkCount,
+    internalLinkCount,
+    externalLinkCount,
     imageCount,
     imagesMissingAlt,
     formCount,
     hasContactForm,
-    hasMailtoLink: linkMetrics.hasMailtoLink,
-    hasTelLink: linkMetrics.hasTelLink,
+    hasMailtoLink,
+    hasTelLink,
     hasViewportMeta,
     hasCanonicalLink,
     hasStructuredData,
@@ -1033,8 +1106,12 @@ export function extractWebsiteContentSignals(params: {
     jsRenderedShell,
     domInspectable,
     extractionQuality,
+    extractionSource,
     extractionWarnings: warnings,
     uninspectableElements,
+    scriptCount,
+    externalScriptCount,
+    moduleScriptCount,
   };
 }
 
@@ -1090,6 +1167,18 @@ export function toWebsiteContentSummary(
       : {}),
     ...(snapshot.extractionQuality !== undefined
       ? { extractionQuality: snapshot.extractionQuality }
+      : {}),
+    ...(snapshot.extractionSource !== undefined
+      ? { extractionSource: snapshot.extractionSource }
+      : {}),
+    ...(snapshot.browserFallbackAttempted !== undefined
+      ? { browserFallbackAttempted: snapshot.browserFallbackAttempted }
+      : {}),
+    ...(snapshot.browserFallbackUsed !== undefined
+      ? { browserFallbackUsed: snapshot.browserFallbackUsed }
+      : {}),
+    ...(snapshot.browserProvider !== undefined
+      ? { browserProvider: snapshot.browserProvider }
       : {}),
     ...(snapshot.extractionWarnings !== undefined
       ? { extractionWarnings: [...snapshot.extractionWarnings] }
@@ -1168,7 +1257,6 @@ export function defaultSingleContentHop(
           : '';
       const primaryEncoding = rawContentEncoding.split(',')[0]?.trim() ?? '';
 
-      // Do not buffer redirect bodies or non-readable binary payloads
       if (REDIRECT_STATUS_CODES.has(statusCode) && locationHeader) {
         res.resume();
         res.destroy();
@@ -1239,7 +1327,6 @@ export function defaultSingleContentHop(
 
       const finalizeSuccess = (): void => {
         const buffer = Buffer.concat(decodedChunks, decompressedBytesRead);
-        // Handle misconfigured servers omitting Content-Encoding: gzip on uncompressed path
         if (!decompressor && isGzipMagicBuffer(buffer)) {
           const fallback = decodeResponseBuffer(
             buffer,
@@ -1329,8 +1416,6 @@ export function defaultSingleContentHop(
         decompressor.on('data', appendOutputChunk);
         decompressor.once('end', finalizeSuccess);
         decompressor.once('error', (err: Error) => {
-          // If we intentionally stopped after hitting the wire/output ceiling AND already
-          // collected valid decompressed HTML prefix, return that valid truncated HTML.
           if (truncated && decompressedBytesRead > 0) {
             finalizeSuccess();
             return;
@@ -1481,8 +1566,8 @@ function buildProtocolTarget(
 }
 
 /**
- * Fetches bounded real HTML content from a validated public host while
- * enforcing IP pinning and full SSRF + DNS revalidation on every redirect hop.
+ * Stage 1 HTTP fetcher + HTML5 DOM extractor.
+ * Enforces IP pinning and full SSRF + DNS revalidation on every redirect hop.
  */
 export async function fetchWebsiteSnapshot(
   initialTarget: ValidatedResolvedHost,
@@ -1539,7 +1624,6 @@ export async function fetchWebsiteSnapshot(
         );
       }
 
-      // Mandatory SSRF + DNS revalidation of EVERY redirect hop
       currentTarget = await resolveAndValidateHost(nextAbsoluteUrl, dnsLookup);
       continue;
     }

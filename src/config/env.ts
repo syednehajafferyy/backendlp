@@ -174,6 +174,27 @@ const envSchema = z
       .min(1)
       .regex(/^[a-zA-Z0-9._-]+$/, 'GEMINI_MODEL must contain only valid model identifier characters')
       .default('gemini-flash-lite-latest'),
+
+    // Optional Stage 2 browser-rendering fallback for JS-rendered SPAs
+    BROWSER_RENDER_ENABLED: booleanFromEnv(true),
+    BROWSER_RENDER_TIMEOUT_MS: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(3_000).max(25_000).default(10_000),
+    ),
+    BROWSER_WS_ENDPOINT: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .trim()
+        .refine(
+          (val) => val.startsWith('ws://') || val.startsWith('wss://'),
+          'BROWSER_WS_ENDPOINT must be a valid WebSocket URL (ws://... or wss://...)',
+        )
+        .optional(),
+    ),
+    CLOUDFLARE_ACCOUNT_ID: optionalNonEmptyString,
+    CLOUDFLARE_API_TOKEN: optionalNonEmptyString,
+    PLAYWRIGHT_EXECUTABLE_PATH: optionalNonEmptyString,
   })
   .superRefine((data, ctx) => {
     if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
@@ -223,6 +244,24 @@ const envSchema = z
           code: z.ZodIssueCode.custom,
           path: ['SMTP_PASS'],
           message: 'SMTP_PASS is required when other SMTP settings are configured',
+        });
+      }
+    }
+
+    // If either Cloudflare Browser Rendering field is provided, require both
+    if (Boolean(data.CLOUDFLARE_ACCOUNT_ID) !== Boolean(data.CLOUDFLARE_API_TOKEN)) {
+      if (!data.CLOUDFLARE_ACCOUNT_ID) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['CLOUDFLARE_ACCOUNT_ID'],
+          message: 'CLOUDFLARE_ACCOUNT_ID is required when CLOUDFLARE_API_TOKEN is set',
+        });
+      }
+      if (!data.CLOUDFLARE_API_TOKEN) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['CLOUDFLARE_API_TOKEN'],
+          message: 'CLOUDFLARE_API_TOKEN is required when CLOUDFLARE_ACCOUNT_ID is set',
         });
       }
     }

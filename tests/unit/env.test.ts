@@ -174,5 +174,33 @@ describe('parseEnv (Zod fail-fast environment validation)', () => {
     expect(prod.integrations.geminiConfigured).toBe(true);
     expect(prod.integrations.pageSpeedConfigured).toBe(false);
   });
+
+  it('validates optional Stage 2 browser rendering env vars cleanly', () => {
+    const withCloudflare = parseEnv({
+      ...VALID_DEV_BASE,
+      CLOUDFLARE_ACCOUNT_ID: 'cf-acct-123',
+      CLOUDFLARE_API_TOKEN: 'cf-token-placeholder',
+      BROWSER_RENDER_TIMEOUT_MS: '12000',
+    });
+    expect(withCloudflare.BROWSER_RENDER_ENABLED).toBe(true);
+    expect(withCloudflare.BROWSER_RENDER_TIMEOUT_MS).toBe(12_000);
+    expect(withCloudflare.CLOUDFLARE_ACCOUNT_ID).toBe('cf-acct-123');
+
+    // Half-configured Cloudflare credentials fail fast
+    expect(() =>
+      parseEnv({
+        ...VALID_DEV_BASE,
+        CLOUDFLARE_ACCOUNT_ID: 'cf-acct-123',
+      }),
+    ).toThrowError(EnvValidationError);
+
+    // Invalid WebSocket scheme fails fast
+    expect(() =>
+      parseEnv({
+        ...VALID_DEV_BASE,
+        BROWSER_WS_ENDPOINT: 'https://not-a-websocket.example',
+      }),
+    ).toThrowError(EnvValidationError);
+  });
 });
 
