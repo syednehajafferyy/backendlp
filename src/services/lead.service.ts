@@ -1,3 +1,4 @@
+import { resolveAuthoritativeUserRole } from '../config/roles';
 import {
   toLeadDetailDto,
   toLeadDto,
@@ -17,20 +18,21 @@ import { ApiError } from '../utils/ApiError';
 
 /**
  * Shared authorization check for lead access across CRUD, Audit Engine, and Email services.
- * - Cross-workspace or nonexistent lead -> 404 (prevents cross-tenant ID enumeration).
- * - AGENT accessing an unassigned lead inside their own workspace -> 403 Forbidden.
+ * - Nonexistent lead -> 404.
+ * - ADMIN -> full access to all leads.
+ * - PUBLIC -> strictly restricted to leads assigned to their own user ID (403 otherwise).
  */
 export function assertLeadAccess(
   lead: LeadWithRelations | null,
   authUser: AuthenticatedUser,
 ): LeadWithRelations {
-  if (!lead || lead.workspaceId !== authUser.workspaceId) {
+  if (!lead) {
     throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
   }
 
-  if (authUser.role === 'AGENT' && lead.assignedToId !== authUser.id) {
+  if (authUser.role !== 'ADMIN' && lead.assignedToId !== authUser.id) {
     throw ApiError.forbidden(
-      'Agents can only access leads assigned to them',
+      'Public users can only access leads assigned to them',
       'FORBIDDEN',
     );
   }
@@ -44,14 +46,19 @@ export interface PaginatedLeadsResult {
 }
 
 export function createLeadService(models: ModelsRegistry) {
-  async function verifyAssigneeInWorkspace(
-    assigneeId: string,
-    workspaceId: string,
-  ): Promise<void> {
-    const assignee = await models.user.findByIdInWorkspace(assigneeId, workspaceId);
+  async function verifyPublicAssignee(assigneeId: string): Promise<void> {
+    const assignee = await models.user.findActiveById(assigneeId);
     if (!assignee || !assignee.isActive) {
       throw ApiError.badRequest(
-        'Assigned user must be an active member of your workspace',
+        'Assigned user must be an active public account',
+        'INVALID_ASSIGNEE',
+      );
+    }
+
+    const assigneeRole = resolveAuthoritativeUserRole(assignee.email, assignee.role);
+    if (assigneeRole !== 'PUBLIC') {
+      throw ApiError.badRequest(
+        'Leads can only be assigned to active PUBLIC user accounts',
         'INVALID_ASSIGNEE',
       );
     }
@@ -64,10 +71,10 @@ export function createLeadService(models: ModelsRegistry) {
     ): Promise<PaginatedLeadsResult> {
       let effectiveAssignedToId: string | undefined = query.assignedToId;
 
-      if (authUser.role === 'AGENT') {
+      if (authUser.role !== 'ADMIN') {
         if (query.assignedToId && query.assignedToId !== authUser.id) {
           throw ApiError.forbidden(
-            'Agents cannot list leads assigned to other team members',
+            'Public users cannot list leads assigned to other users',
             'FORBIDDEN',
           );
         }
@@ -75,7 +82,7 @@ export function createLeadService(models: ModelsRegistry) {
       }
 
       const result = await models.lead.listInWorkspace({
-        workspaceId: authUser.workspaceId,
+        ...(authUser.role === 'ADMIN' ? {} : {}),
         assignedToId: effectiveAssignedToId,
         page: query.page,
         limit: query.limit,
@@ -96,7 +103,7 @@ export function createLeadService(models: ModelsRegistry) {
       authUser: AuthenticatedUser,
       leadId: string,
     ): Promise<LeadDetailDto> {
-      const lead = await models.lead.findByIdInWorkspace(leadId, authUser.workspaceId);
+      const lead = await models.lead.findById(leadId);
       const accessibleLead = assertLeadAccess(lead, authUser);
       return toLeadDetailDto(accessibleLead);
     },
@@ -105,12 +112,12 @@ export function createLeadService(models: ModelsRegistry) {
       authUser: AuthenticatedUser,
       body: CreateLeadBody,
     ): Promise<LeadDto> {
-      if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
-        throw ApiError.forbidden('Only ADMIN or MANAGER can create leads', 'FORBIDDEN');
+      if (authUser.role !== 'ADMIN') {
+        throw ApiError.forbidden('Only the administrator can create leads', 'FORBIDDEN');
       }
 
       if (body.assignedToId) {
-        await verifyAssigneeInWorkspace(body.assignedToId, authUser.workspaceId);
+        await verifyPublicAssignee(body.assignedToId);
       }
 
       const created = await models.lead.createInWorkspace({
@@ -130,28 +137,66 @@ export function createLeadService(models: ModelsRegistry) {
       leadId: string,
       body: UpdateLeadBody,
     ): Promise<LeadDto> {
-      if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
-        throw ApiError.forbidden('Only ADMIN or MANAGER can update leads', 'FORBIDDEN');
+      const existing = await models.lead.findById(leadId);
+      const accessibleLead = assertLeadAccess(existing, authUser);
+
+      if (authUser.role !== 'ADMIN') {
+        if (body.assignedToId !== undefined) {
+          throw ApiError.forbidden(
+            'Only the administrator can assign or reassign leads',
+            'FORBIDDEN',
+          );
+        }
+        if (body.score !== undefined) {
+          throw ApiError.forbidden(
+            'Public users cannot modify lead audit scores directly',
+            'FORBIDDEN',
+          );
+        }
+      } else if (body.assignedToId !== undefined && body.assignedToId !== null) {
+        await verifyPublicAssignee(body.assignedToId);
       }
 
-      const existing = await models.lead.findByIdInWorkspace(leadId, authUser.workspaceId);
-      if (!existing) {
-        throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
-      }
-
-      if (body.assignedToId !== undefined && body.assignedToId !== null) {
-        await verifyAssigneeInWorkspace(body.assignedToId, authUser.workspaceId);
-      }
-
-      const updated = await models.lead.updateInWorkspace(leadId, authUser.workspaceId, {
+      const updated = await models.lead.updateById(accessibleLead.id, {
         ...(body.companyName !== undefined ? { companyName: body.companyName } : {}),
         ...(body.domain !== undefined ? { domain: body.domain } : {}),
         ...(body.contactEmail !== undefined ? { contactEmail: body.contactEmail } : {}),
         ...(body.status !== undefined ? { status: body.status } : {}),
-        ...(body.score !== undefined ? { score: body.score } : {}),
-        ...(body.assignedToId !== undefined ? { assignedToId: body.assignedToId } : {}),
+        ...(authUser.role === 'ADMIN' && body.score !== undefined ? { score: body.score } : {}),
+        ...(authUser.role === 'ADMIN' && body.assignedToId !== undefined
+          ? { assignedToId: body.assignedToId }
+          : {}),
       });
 
+      if (!updated) {
+        throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
+      }
+
+      return toLeadDto(updated);
+    },
+
+    async assignLead(
+      authUser: AuthenticatedUser,
+      leadId: string,
+      assignedToId: string | null,
+    ): Promise<LeadDto> {
+      if (authUser.role !== 'ADMIN') {
+        throw ApiError.forbidden(
+          'Only the administrator can assign or reassign leads',
+          'FORBIDDEN',
+        );
+      }
+
+      const existing = await models.lead.findById(leadId);
+      if (!existing) {
+        throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
+      }
+
+      if (assignedToId !== null) {
+        await verifyPublicAssignee(assignedToId);
+      }
+
+      const updated = await models.lead.updateById(existing.id, { assignedToId });
       if (!updated) {
         throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
       }
@@ -164,10 +209,10 @@ export function createLeadService(models: ModelsRegistry) {
       leadId: string,
     ): Promise<void> {
       if (authUser.role !== 'ADMIN') {
-        throw ApiError.forbidden('Only ADMIN can delete leads', 'FORBIDDEN');
+        throw ApiError.forbidden('Only the administrator can delete leads', 'FORBIDDEN');
       }
 
-      const deleted = await models.lead.deleteInWorkspace(leadId, authUser.workspaceId);
+      const deleted = await models.lead.deleteById(leadId);
       if (!deleted) {
         throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');
       }
@@ -176,4 +221,3 @@ export function createLeadService(models: ModelsRegistry) {
 }
 
 export type LeadService = ReturnType<typeof createLeadService>;
-

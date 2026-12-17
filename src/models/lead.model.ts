@@ -56,7 +56,7 @@ export type LeadSortField = 'createdAt' | 'updatedAt' | 'score' | 'companyName' 
 export type SortOrder = 'asc' | 'desc';
 
 export interface LeadListFilters {
-  readonly workspaceId: string;
+  readonly workspaceId?: string;
   readonly assignedToId?: string;
   readonly page: number;
   readonly limit: number;
@@ -140,7 +140,7 @@ export function createLeadModel(prisma: PrismaClient) {
       filters: LeadListFilters,
     ): Promise<{ readonly items: LeadWithRelations[]; readonly meta: PaginationMeta }> {
       const where: Prisma.LeadWhereInput = {
-        workspaceId: filters.workspaceId,
+        ...(filters.workspaceId ? { workspaceId: filters.workspaceId } : {}),
         ...(filters.assignedToId ? { assignedToId: filters.assignedToId } : {}),
         ...(filters.status ? { status: filters.status } : {}),
         ...(filters.minScore !== undefined ? { score: { gte: filters.minScore } } : {}),
@@ -180,6 +180,19 @@ export function createLeadModel(prisma: PrismaClient) {
       };
     },
 
+    async findById(id: string): Promise<LeadWithRelations | null> {
+      return prisma.lead.findUnique({
+        where: { id },
+        include: {
+          assignedTo: { select: PUBLIC_USER_SELECT },
+          auditReports: {
+            orderBy: { executedAt: 'desc' },
+            take: 10,
+          },
+        },
+      });
+    },
+
     async findByIdInWorkspace(
       id: string,
       workspaceId: string,
@@ -217,6 +230,30 @@ export function createLeadModel(prisma: PrismaClient) {
       });
     },
 
+    async updateById(
+      id: string,
+      data: {
+        readonly companyName?: string;
+        readonly domain?: string;
+        readonly contactEmail?: string;
+        readonly status?: LeadStatus;
+        readonly score?: number;
+        readonly assignedToId?: string | null;
+      },
+    ): Promise<LeadWithRelations | null> {
+      const existing = await prisma.lead.findUnique({
+        where: { id },
+        select: { id: true },
+      });
+      if (!existing) return null;
+
+      return prisma.lead.update({
+        where: { id: existing.id },
+        data,
+        include: LEAD_INCLUDE,
+      });
+    },
+
     async updateInWorkspace(
       id: string,
       workspaceId: string,
@@ -240,6 +277,13 @@ export function createLeadModel(prisma: PrismaClient) {
         data,
         include: LEAD_INCLUDE,
       });
+    },
+
+    async deleteById(id: string): Promise<boolean> {
+      const deleted = await prisma.lead.deleteMany({
+        where: { id },
+      });
+      return deleted.count > 0;
     },
 
     async deleteInWorkspace(id: string, workspaceId: string): Promise<boolean> {

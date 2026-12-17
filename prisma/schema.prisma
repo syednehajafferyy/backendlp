@@ -9,8 +9,7 @@ datasource db {
 
 enum UserRole {
   ADMIN
-  MANAGER
-  AGENT
+  PUBLIC
 }
 
 enum PlanTier {
@@ -63,7 +62,7 @@ model User {
   name               String              @db.VarChar(120)
   email              String              @unique @db.VarChar(255)
   passwordHash       String              @db.VarChar(255)
-  role               UserRole            @default(AGENT)
+  role               UserRole            @default(PUBLIC)
   isActive           Boolean             @default(true)
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt

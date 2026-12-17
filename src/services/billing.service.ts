@@ -288,9 +288,9 @@ export function createBillingService(deps: BillingServiceDependencies) {
 
   return {
     async getSummary(authUser: AuthenticatedUser): Promise<BillingSummaryResult> {
-      if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
+      if (authUser.role !== 'ADMIN') {
         throw ApiError.forbidden(
-          'Only ADMIN or MANAGER can access workspace billing summary',
+          'Only the administrator can access workspace billing summary',
           'FORBIDDEN',
         );
       }
@@ -311,9 +311,9 @@ export function createBillingService(deps: BillingServiceDependencies) {
       authUser: AuthenticatedUser,
       body: CreateCheckoutBody,
     ): Promise<CheckoutInitResult> {
-      if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
+      if (authUser.role !== 'ADMIN') {
         throw ApiError.forbidden(
-          'Only ADMIN or MANAGER can initiate billing checkout sessions',
+          'Only the administrator can initiate billing checkout sessions',
           'FORBIDDEN',
         );
       }
@@ -375,9 +375,9 @@ export function createBillingService(deps: BillingServiceDependencies) {
       authUser: AuthenticatedUser,
       sessionId: string,
     ): Promise<CheckoutStatusResult> {
-      if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
+      if (authUser.role !== 'ADMIN') {
         throw ApiError.forbidden(
-          'Only ADMIN or MANAGER can inspect checkout sessions',
+          'Only the administrator can inspect checkout sessions',
           'FORBIDDEN',
         );
       }

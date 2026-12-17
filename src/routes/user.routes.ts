@@ -20,13 +20,13 @@ export function createUserRouter(deps: UserRouterDependencies): Router {
 
   router.get(
     '/',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     asyncHandler(deps.controller.list),
   );
 
   router.get(
     '/:id',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     validate({ params: userIdParamsSchema }),
     asyncHandler(deps.controller.getById),
   );

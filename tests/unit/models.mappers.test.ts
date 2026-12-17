@@ -7,6 +7,7 @@ import {
   type User,
 } from '@prisma/client';
 import { describe, expect, it } from 'vitest';
+import { DESIGNATED_ADMIN_EMAIL } from '../../src/config/roles';
 import {
   buildPaginationMeta,
   toCreditTransactionDto,
@@ -25,7 +26,7 @@ describe('Model DTO mappers and pagination helpers', () => {
       id: '11111111-1111-4111-8111-111111111111',
       workspaceId: '22222222-2222-4222-8222-222222222222',
       name: 'Admin User',
-      email: 'admin@leadpulse.local',
+      email: DESIGNATED_ADMIN_EMAIL,
       passwordHash: '$2a$12$never_leak_this_hash',
       role: UserRole.ADMIN,
       isActive: true,
@@ -38,7 +39,7 @@ describe('Model DTO mappers and pagination helpers', () => {
       id: fullUser.id,
       workspaceId: fullUser.workspaceId,
       name: 'Admin User',
-      email: 'admin@leadpulse.local',
+      email: DESIGNATED_ADMIN_EMAIL,
       role: UserRole.ADMIN,
       isActive: true,
       createdAt: now.toISOString(),

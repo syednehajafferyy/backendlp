@@ -43,7 +43,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
       title: 'LeadPulse SaaS API',
       version: '1.0.0',
       description:
-        'B2B Domain Audit, Billing & Automated Outreach Engine. Built in 100% strict TypeScript with JWT Access + HttpOnly Refresh Rotation, multi-role RBAC (ADMIN, MANAGER, AGENT), workspace isolation, SSRF/DNS-pinned auditing, 24h Redis caching, branded HTML SMTP outreach, and signature-verified idempotent Stripe Test Mode billing.',
+        'B2B Domain Audit, Billing & Automated Outreach Engine. Built in 100% strict TypeScript with JWT Access + HttpOnly Refresh Rotation, strict Single-Admin & Public RBAC (ADMIN, PUBLIC), SSRF/DNS-pinned auditing, 24h Redis caching, branded HTML SMTP outreach, and signature-verified idempotent Stripe Test Mode billing.',
     },
     servers: [
       {
@@ -109,7 +109,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
       schemas: {
         UserRole: {
           type: 'string',
-          enum: ['ADMIN', 'MANAGER', 'AGENT'],
+          enum: ['ADMIN', 'PUBLIC'],
         },
         PlanTier: {
           type: 'string',
@@ -566,9 +566,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
         get: {
           tags: ['Authentication'],
           summary: 'Get authenticated user profile and workspace credits',
-          description: 'Allowed roles: `ADMIN`, `MANAGER`, `AGENT`. Never exposes `passwordHash`.',
+          description: 'Allowed roles: `ADMIN`, `PUBLIC`. Never exposes `passwordHash`.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER', 'AGENT']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           responses: {
             '200': {
               description: 'Current user and workspace summary',
@@ -597,10 +597,10 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
       '/api/v1/users': {
         get: {
           tags: ['Users'],
-          summary: 'List active users in the authenticated workspace',
-          description: 'Allowed roles: `ADMIN`, `MANAGER`. Strictly workspace-scoped.',
+          summary: 'List all active users across the platform',
+          description: 'Allowed roles: `ADMIN` only.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           responses: {
             '200': {
               description: 'Active workspace members',
@@ -617,7 +617,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
           },
         },
         post: {
@@ -653,7 +653,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (MANAGER or AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin violation)'),
             '409': errorResponse('Email already exists'),
             '422': errorResponse('Validation error'),
           },
@@ -664,10 +664,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
         get: {
           tags: ['Users'],
           summary: 'Get a single workspace member by ID',
-          description:
-            'Allowed roles: `ADMIN`, `MANAGER`. Returns `404` for users outside the caller workspace.',
+          description: 'Allowed roles: `ADMIN` only. Returns `404` when user does not exist.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
           responses: {
             '200': {
@@ -682,7 +681,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '404': errorResponse('User not found in workspace'),
             '422': errorResponse('Invalid UUID'),
           },
@@ -694,9 +693,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Leads'],
           summary: 'List leads with pagination, filtering, and sorting',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER` (all workspace leads), `AGENT` (assigned leads only). Strictly workspace-scoped.',
+            'Allowed roles: `ADMIN` (all leads), `PUBLIC` (assigned leads only).',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER', 'AGENT']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           parameters: [
             { $ref: '#/components/parameters/PageQueryParam' },
             {
@@ -761,7 +760,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT filtering by another user)'),
+            '403': errorResponse('Forbidden (PUBLIC filtering by another user)'),
             '422': errorResponse('Invalid query parameters'),
           },
         },
@@ -769,9 +768,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Leads'],
           summary: 'Create a new lead in the authenticated workspace',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`. Sanitizes text against XSS, normalizes/validates public hostnames, and verifies assignee belongs to same workspace.',
+            'Allowed roles: `ADMIN` only. Sanitizes text against XSS, normalizes/validates public hostnames, and verifies assignee is an active PUBLIC user.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           requestBody: {
             required: true,
             content: jsonContent({
@@ -800,7 +799,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             },
             '400': errorResponse('Invalid assignee outside workspace'),
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '422': errorResponse('Validation error'),
           },
         },
@@ -811,9 +810,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Audits'],
           summary: 'Execute bounded-concurrency bulk domain audits',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`. Accepts 1–10 lead UUIDs (deduplicated), executes up to 3 concurrently with SSRF protection, 24h Redis caching, atomic credits, and isolated per-lead error reporting. Audit rate-limited.',
+            'Allowed roles: `ADMIN` only. Accepts 1–10 lead UUIDs (deduplicated), executes up to 3 concurrently with SSRF protection, 24h Redis caching, atomic credits, and isolated per-lead error reporting. Audit rate-limited.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           requestBody: {
             required: true,
             content: jsonContent({
@@ -853,7 +852,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '422': errorResponse('Validation error (>10 IDs or invalid UUIDs)'),
             '429': errorResponse('Audit quota rate limit exceeded'),
           },
@@ -865,9 +864,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Leads'],
           summary: 'Get lead details and recent audit report history',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER` (workspace lead), `AGENT` (assigned lead only; `403` unassigned). Cross-workspace returns `404`.',
+            'Allowed roles: `ADMIN` (any lead), `PUBLIC` (assigned lead only; `403` otherwise).',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER', 'AGENT']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
           responses: {
             '200': {
@@ -882,7 +881,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (unassigned AGENT)'),
+            '403': errorResponse('Forbidden (unassigned PUBLIC user)'),
             '404': errorResponse('Lead not found in workspace'),
             '422': errorResponse('Invalid UUID'),
           },
@@ -890,9 +889,10 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
         patch: {
           tags: ['Leads'],
           summary: 'Update lead properties, status, or assignment',
-          description: 'Allowed roles: `ADMIN`, `MANAGER`. Cross-workspace returns `404`.',
+          description:
+            'Allowed roles: `ADMIN` (all fields including assignment), `PUBLIC` (permitted fields on assigned leads only; `assignedToId` and `score` rejected with `403`).',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
           requestBody: {
             required: true,
@@ -924,7 +924,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             },
             '400': errorResponse('Invalid assignee outside workspace'),
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '404': errorResponse('Lead not found in workspace'),
             '422': errorResponse('Validation error'),
           },
@@ -939,9 +939,48 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           responses: {
             '204': { description: 'Lead deleted (No Content)' },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (MANAGER or AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin violation)'),
             '404': errorResponse('Lead not found in workspace'),
             '422': errorResponse('Invalid UUID'),
+          },
+        },
+      },
+
+      '/api/v1/leads/{id}/assign': {
+        patch: {
+          tags: ['Leads'],
+          summary: 'Assign or reassign a lead to an active PUBLIC user',
+          description: 'Allowed roles: `ADMIN` only. Public users receive `403 Forbidden`.',
+          security: BEARER_AUTH,
+          'x-roles': rolesExt(['ADMIN']),
+          parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: 'object',
+              required: ['assignedToId'],
+              additionalProperties: false,
+              properties: {
+                assignedToId: { type: 'string', format: 'uuid', nullable: true },
+              },
+            }),
+          },
+          responses: {
+            '200': {
+              description: 'Lead assignment updated',
+              content: jsonContent({
+                type: 'object',
+                required: ['success', 'data'],
+                properties: {
+                  success: { type: 'boolean', enum: [true] },
+                  data: { $ref: '#/components/schemas/LeadDto' },
+                },
+              }),
+            },
+            '400': errorResponse('Invalid or non-public assignee'),
+            '401': errorResponse('Unauthorized'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
+            '404': errorResponse('Lead not found'),
           },
         },
       },
@@ -951,9 +990,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Audits'],
           summary: 'Run SSL/HTTP + PageSpeed v5 domain audit with 24h Redis cache',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`, `AGENT` (assigned lead only). Enforces SSRF & DNS-pinned probes, checks 24h Redis cache `audit:domain:{hostname}` (0 credits on cache hit), deducts 1 credit atomically on live run (auto-refunded on 502), and updates lead to `AUDITED`. `?forceRefresh=true` is restricted to `ADMIN` and `MANAGER` (`403` for `AGENT`). Audit rate-limited.',
+            'Allowed roles: `ADMIN`, `PUBLIC` (assigned lead only). Enforces SSRF & DNS-pinned probes, checks 24h Redis cache `audit:domain:{hostname}` (0 credits on cache hit), deducts 1 credit atomically on live run (auto-refunded on 502), and updates lead to `AUDITED`. `?forceRefresh=true` is restricted to `ADMIN` only (`403` for `PUBLIC`). Audit rate-limited.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER', 'AGENT']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           parameters: [
             { $ref: '#/components/parameters/UuidIdParam' },
             {
@@ -961,7 +1000,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               in: 'query',
               required: false,
               schema: { type: 'boolean', default: false },
-              description: 'Bypass 24h Redis cache (`ADMIN` and `MANAGER` only).',
+              description: 'Bypass 24h Redis cache (`ADMIN` only).',
             },
           ],
           responses: {
@@ -978,7 +1017,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             },
             '400': errorResponse('SSRF blocked or DNS resolution failed'),
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (unassigned AGENT, AGENT forceRefresh, or insufficient credits)'),
+            '403': errorResponse('Forbidden (unassigned PUBLIC user, PUBLIC forceRefresh, or insufficient credits)'),
             '404': errorResponse('Lead not found in workspace'),
             '422': errorResponse('Validation error'),
             '429': errorResponse('Audit quota rate limit exceeded'),
@@ -992,9 +1031,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Outreach'],
           summary: 'Send branded HTML audit outreach email via SMTP',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`, `AGENT` (assigned lead only). Requires an existing `AuditReport` (`400` otherwise), escapes all HTML/header values, delivers via Nodemailer SMTP, and transitions lead status to `CONTACTED` only upon verified delivery.',
+            'Allowed roles: `ADMIN`, `PUBLIC` (assigned lead only). Requires an existing `AuditReport` (`400` otherwise), escapes all HTML/header values, delivers via Nodemailer SMTP, and transitions lead status to `CONTACTED` only upon verified delivery.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER', 'AGENT']),
+          'x-roles': rolesExt(['ADMIN', 'PUBLIC']),
           parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
           requestBody: {
             required: false,
@@ -1031,7 +1070,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             },
             '400': errorResponse('Lead has not been audited yet'),
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (unassigned AGENT)'),
+            '403': errorResponse('Forbidden (unassigned PUBLIC user)'),
             '404': errorResponse('Lead not found in workspace'),
             '422': errorResponse('Validation error'),
             '502': errorResponse('SMTP delivery failed or SMTP not configured (status unchanged)'),
@@ -1044,9 +1083,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Billing'],
           summary: 'Get workspace credit balance, plan tier, and credit pack catalog',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER` (`AGENT` receives `403` and reads current credit balance via `GET /api/v1/auth/me`).',
+            'Allowed roles: `ADMIN` only (`PUBLIC` receives `403` and reads current credit balance via `GET /api/v1/auth/me`).',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           responses: {
             '200': {
               description: 'Billing summary and server-authoritative credit pack catalog',
@@ -1071,7 +1110,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
           },
         },
       },
@@ -1081,9 +1120,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Billing'],
           summary: 'Create Stripe Test Mode Checkout session for a credit pack',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`. Accepts only server-defined `packId`; prices and credit amounts are resolved strictly server-side. Credits are never granted until signature-verified webhook fulfillment.',
+            'Allowed roles: `ADMIN` only. Accepts only server-defined `packId`; prices and credit amounts are resolved strictly server-side. Credits are never granted until signature-verified webhook fulfillment.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           requestBody: {
             required: true,
             content: jsonContent({
@@ -1117,7 +1156,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             },
             '400': errorResponse('Non-test Stripe key rejected'),
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '422': errorResponse('Validation error'),
             '502': errorResponse('Stripe not configured or upstream Stripe API error'),
           },
@@ -1129,9 +1168,9 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
           tags: ['Billing'],
           summary: 'Inspect Stripe Checkout session status (ownership-validated)',
           description:
-            'Allowed roles: `ADMIN`, `MANAGER`. Read-only status check validating `metadata.workspaceId === req.user.workspaceId` (`404` for other workspaces). Never mutates credits.',
+            'Allowed roles: `ADMIN` only. Read-only status check validating `metadata.workspaceId === req.user.workspaceId` (`404` for other workspaces). Never mutates credits.',
           security: BEARER_AUTH,
-          'x-roles': rolesExt(['ADMIN', 'MANAGER']),
+          'x-roles': rolesExt(['ADMIN']),
           parameters: [
             {
               name: 'sessionId',
@@ -1165,7 +1204,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC)'),
             '404': errorResponse('Checkout session not found in workspace'),
           },
         },
@@ -1196,7 +1235,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (MANAGER or AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin violation)'),
             '422': errorResponse('Invalid pagination parameters'),
           },
         },
@@ -1227,7 +1266,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (MANAGER or AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin violation)'),
             '422': errorResponse('Invalid pagination parameters'),
           },
         },
@@ -1267,7 +1306,7 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
               }),
             },
             '401': errorResponse('Unauthorized'),
-            '403': errorResponse('Forbidden (MANAGER or AGENT)'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin violation)'),
             '422': errorResponse('Validation error'),
           },
         },

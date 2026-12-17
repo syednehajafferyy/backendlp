@@ -22,20 +22,20 @@ export function createBillingRouter(deps: BillingRouterDependencies): Router {
 
   router.get(
     '/summary',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     asyncHandler(deps.controller.getSummary),
   );
 
   router.post(
     '/checkout',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     validate({ body: createCheckoutBodySchema }),
     asyncHandler(deps.controller.createCheckout),
   );
 
   router.get(
     '/checkout/:sessionId',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     validate({ params: checkoutSessionParamsSchema }),
     asyncHandler(deps.controller.getCheckoutSession),
   );

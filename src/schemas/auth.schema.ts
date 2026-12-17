@@ -31,10 +31,13 @@ export const registerBodySchema = z
   })
   .strict();
 
+export const loginPortalSchema = z.enum(['ADMIN', 'PUBLIC']);
+
 export const loginBodySchema = z
   .object({
     email: z.string().trim().toLowerCase().email('Must be a valid email address').max(255),
     password: z.string().min(1, 'Password is required').max(128),
+    portal: loginPortalSchema.optional(),
   })
   .strict();
 
@@ -43,7 +46,7 @@ export const createWorkspaceUserBodySchema = z
     name: sanitizedNameSchema,
     email: z.string().trim().toLowerCase().email('Must be a valid email address').max(255),
     password: passwordSchema,
-    role: z.enum(['ADMIN', 'MANAGER', 'AGENT']),
+    role: z.enum(['ADMIN', 'PUBLIC']).optional().default('PUBLIC'),
   })
   .strict();
 

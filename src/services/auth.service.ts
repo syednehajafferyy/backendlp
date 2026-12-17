@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import type { Logger } from 'pino';
 import type { AppEnv } from '../config/env';
 import {
+  isDesignatedAdminEmail,
+  resolveAuthoritativeUserRole,
+} from '../config/roles';
+import {
   toPublicUserDto,
   toWorkspaceDto,
   type ModelsRegistry,
@@ -105,10 +109,18 @@ export function createAuthService(deps: AuthServiceDependencies) {
 
   return {
     async register(input: RegisterBody): Promise<AuthSessionResult> {
+      if (isDesignatedAdminEmail(input.email)) {
+        throw ApiError.conflict(
+          'This email address is reserved and cannot be registered',
+          'EMAIL_RESERVED',
+        );
+      }
+
       const workspaceName = input.workspaceName ?? `${input.name}'s Workspace`;
       const workspaceSlug = buildWorkspaceSlug(workspaceName);
       const passwordHash = await hashPassword(input.password);
 
+      // Every newly registered user receives the PUBLIC role — never ADMIN.
       const { user, workspace } = await models.user.createWorkspaceAndAdmin({
         workspaceName,
         workspaceSlug,
@@ -116,13 +128,13 @@ export function createAuthService(deps: AuthServiceDependencies) {
         name: input.name,
         email: input.email,
         passwordHash,
-        role: 'ADMIN',
+        role: 'PUBLIC',
       });
 
       return issueInitialSession({
         userId: user.id,
         email: user.email,
-        role: user.role,
+        role: 'PUBLIC',
         workspaceId: user.workspaceId,
         userDto: toPublicUserDto(user),
         workspaceDto: toWorkspaceDto(workspace),
@@ -146,10 +158,26 @@ export function createAuthService(deps: AuthServiceDependencies) {
         throw ApiError.forbidden('User account is deactivated', 'ACCOUNT_INACTIVE');
       }
 
+      const verifiedRole = resolveAuthoritativeUserRole(found.user.email, found.user.role);
+
+      if (input.portal === 'ADMIN' && verifiedRole !== 'ADMIN') {
+        throw ApiError.forbidden(
+          'You are not authorized to access the Admin portal.',
+          'ADMIN_PORTAL_FORBIDDEN',
+        );
+      }
+
+      if (input.portal === 'PUBLIC' && verifiedRole === 'ADMIN') {
+        throw ApiError.forbidden(
+          'Administrator accounts must sign in through the Admin portal.',
+          'PUBLIC_PORTAL_FORBIDDEN',
+        );
+      }
+
       return issueInitialSession({
         userId: found.user.id,
         email: found.user.email,
-        role: found.user.role,
+        role: verifiedRole,
         workspaceId: found.user.workspaceId,
         userDto: toPublicUserDto(found.user),
         workspaceDto: toWorkspaceDto(found.workspace),
@@ -233,11 +261,13 @@ export function createAuthService(deps: AuthServiceDependencies) {
         );
       }
 
+      const verifiedRole = resolveAuthoritativeUserRole(found.user.email, found.user.role);
+
       const accessToken = signAccessToken(
         {
           sub: found.user.id,
           email: found.user.email,
-          role: found.user.role,
+          role: verifiedRole,
           workspaceId: found.user.workspaceId,
         },
         env.JWT_ACCESS_SECRET,
@@ -309,16 +339,18 @@ export function createAuthService(deps: AuthServiceDependencies) {
       };
     },
 
-    async listWorkspaceUsers(workspaceId: string): Promise<PublicUserDto[]> {
-      const users = await models.user.listInWorkspace(workspaceId);
+    async listWorkspaceUsers(_workspaceId: string): Promise<PublicUserDto[]> {
+      // The single global ADMIN views all active accounts across the platform so leads can be
+      // assigned to any registered PUBLIC user regardless of workspace creation history.
+      const users = await models.user.listAllActive();
       return users.map(toPublicUserDto);
     },
 
     async getWorkspaceUserById(
       userId: string,
-      workspaceId: string,
+      _workspaceId: string,
     ): Promise<PublicUserDto> {
-      const user = await models.user.findByIdInWorkspace(userId, workspaceId);
+      const user = await models.user.findActiveById(userId);
       if (!user) {
         throw ApiError.notFound('User not found', 'USER_NOT_FOUND');
       }
@@ -329,13 +361,27 @@ export function createAuthService(deps: AuthServiceDependencies) {
       workspaceId: string,
       input: CreateWorkspaceUserBody,
     ): Promise<PublicUserDto> {
+      if (input.role && input.role !== 'PUBLIC') {
+        throw ApiError.forbidden(
+          'Only one administrator account is permitted in LeadScope.',
+          'SINGLE_ADMIN_VIOLATION',
+        );
+      }
+
+      if (isDesignatedAdminEmail(input.email)) {
+        throw ApiError.conflict(
+          'The designated administrator account already exists and cannot be duplicated.',
+          'EMAIL_RESERVED',
+        );
+      }
+
       const passwordHash = await hashPassword(input.password);
       const created = await models.user.createInWorkspace({
         workspaceId,
         name: input.name,
         email: input.email,
         passwordHash,
-        role: input.role,
+        role: 'PUBLIC',
       });
       return toPublicUserDto(created);
     },

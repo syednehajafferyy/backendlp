@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
+import { DESIGNATED_ADMIN_EMAIL } from '../../src/config/roles';
 import { createAuthMiddleware } from '../../src/middlewares/auth.middleware';
 import { createErrorMiddleware } from '../../src/middlewares/error.middleware';
 import { authorizeRoles } from '../../src/middlewares/rbac.middleware';
@@ -23,23 +24,9 @@ function buildRbacTestApp(): express.Express {
     res.json({ success: true, user: req.user });
   });
 
-  app.get(
-    '/manager-or-admin',
-    authenticate,
-    authorizeRoles('ADMIN', 'MANAGER'),
-    (req, res) => {
-      res.json({ success: true, user: req.user });
-    },
-  );
-
-  app.get(
-    '/all-roles',
-    authenticate,
-    authorizeRoles('ADMIN', 'MANAGER', 'AGENT'),
-    (req, res) => {
-      res.json({ success: true, user: req.user });
-    },
-  );
+  app.get('/all-roles', authenticate, authorizeRoles('ADMIN', 'PUBLIC'), (req, res) => {
+    res.json({ success: true, user: req.user });
+  });
 
   app.get('/no-auth-rbac', authorizeRoles('ADMIN'), (_req, res) => {
     res.json({ success: true });
@@ -49,11 +36,15 @@ function buildRbacTestApp(): express.Express {
   return app;
 }
 
-function makeToken(role: UserRole, expiresIn: number | '15m' = '15m'): string {
+function makeToken(
+  role: UserRole,
+  expiresIn: number | '15m' = '15m',
+  email?: string,
+): string {
   return signAccessToken(
     {
       sub: crypto.randomUUID(),
-      email: `${role.toLowerCase()}@leadpulse.local`,
+      email: email ?? (role === 'ADMIN' ? DESIGNATED_ADMIN_EMAIL : 'public@leadpulse.local'),
       role,
       workspaceId: crypto.randomUUID(),
     },
@@ -62,7 +53,7 @@ function makeToken(role: UserRole, expiresIn: number | '15m' = '15m'): string {
   );
 }
 
-describe('Auth and RBAC middlewares', () => {
+describe('Auth and strict ADMIN/PUBLIC RBAC middlewares', () => {
   it('rejects missing, malformed, tampered, and expired Bearer tokens with 401', async () => {
     const app = buildRbacTestApp();
 
@@ -84,39 +75,31 @@ describe('Auth and RBAC middlewares', () => {
 
     const expired = await request(app)
       .get('/all-roles')
-      .set('Authorization', `Bearer ${makeToken('AGENT', -5)}`);
+      .set('Authorization', `Bearer ${makeToken('PUBLIC', -5)}`);
     expect(expired.status).toBe(401);
     expect(expired.body.error.code).toBe('TOKEN_EXPIRED');
   });
 
-  it('enforces ADMIN, MANAGER, and AGENT RBAC boundaries accurately', async () => {
+  it('enforces single-admin ADMIN vs PUBLIC RBAC boundaries and downgrades non-designated ADMIN tokens', async () => {
     const app = buildRbacTestApp();
-    const adminToken = makeToken('ADMIN');
-    const managerToken = makeToken('MANAGER');
-    const agentToken = makeToken('AGENT');
+    const adminToken = makeToken('ADMIN', '15m', DESIGNATED_ADMIN_EMAIL);
+    const publicToken = makeToken('PUBLIC', '15m', 'member@example.com');
+    const spoofedAdminToken = makeToken('ADMIN', '15m', 'impostor@example.com');
 
     expect(
       (await request(app).get('/admin-only').set('Authorization', `Bearer ${adminToken}`)).status,
     ).toBe(200);
     expect(
-      (await request(app).get('/admin-only').set('Authorization', `Bearer ${managerToken}`))
-        .status,
+      (await request(app).get('/admin-only').set('Authorization', `Bearer ${publicToken}`)).status,
     ).toBe(403);
+    // Even if a JWT claims ADMIN for a non-designated email, single-admin invariant rejects it
     expect(
-      (await request(app).get('/admin-only').set('Authorization', `Bearer ${agentToken}`)).status,
-    ).toBe(403);
-
-    expect(
-      (await request(app).get('/manager-or-admin').set('Authorization', `Bearer ${managerToken}`))
-        .status,
-    ).toBe(200);
-    expect(
-      (await request(app).get('/manager-or-admin').set('Authorization', `Bearer ${agentToken}`))
+      (await request(app).get('/admin-only').set('Authorization', `Bearer ${spoofedAdminToken}`))
         .status,
     ).toBe(403);
 
     expect(
-      (await request(app).get('/all-roles').set('Authorization', `Bearer ${agentToken}`)).status,
+      (await request(app).get('/all-roles').set('Authorization', `Bearer ${publicToken}`)).status,
     ).toBe(200);
   });
 
@@ -126,4 +109,3 @@ describe('Auth and RBAC middlewares', () => {
     expect(res.body.error.code).toBe('UNAUTHORIZED');
   });
 });
-

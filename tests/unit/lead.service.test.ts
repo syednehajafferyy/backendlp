@@ -1,5 +1,6 @@
 import { LeadStatus } from '@prisma/client';
 import { describe, expect, it } from 'vitest';
+import { DESIGNATED_ADMIN_EMAIL } from '../../src/config/roles';
 import type { LeadWithRelations } from '../../src/models';
 import { assertLeadAccess } from '../../src/services/lead.service';
 import type { AuthenticatedUser } from '../../src/types/express';
@@ -7,8 +8,9 @@ import { ApiError } from '../../src/utils/ApiError';
 
 const WS_A = '11111111-1111-4111-8111-111111111111';
 const WS_B = '22222222-2222-4222-8222-222222222222';
-const AGENT_1 = '33333333-3333-4333-8333-333333333333';
-const AGENT_2 = '44444444-4444-4444-8444-444444444444';
+const PUBLIC_1 = '33333333-3333-4333-8333-333333333333';
+const PUBLIC_2 = '44444444-4444-4444-8444-444444444444';
+const ADMIN_ID = '99999999-9999-4999-8999-999999999999';
 
 function makeLead(overrides: Partial<LeadWithRelations> = {}): LeadWithRelations {
   const now = new Date();
@@ -20,8 +22,8 @@ function makeLead(overrides: Partial<LeadWithRelations> = {}): LeadWithRelations
     contactEmail: 'it@acme-school.org',
     status: LeadStatus.NEW,
     score: 0,
-    assignedToId: AGENT_1,
-    createdById: AGENT_2,
+    assignedToId: PUBLIC_1,
+    createdById: ADMIN_ID,
     createdAt: now,
     updatedAt: now,
     assignedTo: null,
@@ -30,18 +32,18 @@ function makeLead(overrides: Partial<LeadWithRelations> = {}): LeadWithRelations
   };
 }
 
-describe('assertLeadAccess (workspace and agent authorization guard)', () => {
-  it('throws 404 when lead is null or belongs to another workspace', () => {
-    const adminA: AuthenticatedUser = {
-      id: AGENT_2,
-      email: 'admin@a.test',
+describe('assertLeadAccess (strict ADMIN / PUBLIC lead authorization)', () => {
+  it('throws 404 when lead does not exist', () => {
+    const admin: AuthenticatedUser = {
+      id: ADMIN_ID,
+      email: DESIGNATED_ADMIN_EMAIL,
       role: 'ADMIN',
       workspaceId: WS_A,
     };
 
-    expect(() => assertLeadAccess(null, adminA)).toThrowError(ApiError);
     try {
-      assertLeadAccess(makeLead({ workspaceId: WS_B }), adminA);
+      assertLeadAccess(null, admin);
+      expect.unreachable('Expected 404');
     } catch (err: unknown) {
       expect(err).toBeInstanceOf(ApiError);
       if (err instanceof ApiError) {
@@ -51,45 +53,49 @@ describe('assertLeadAccess (workspace and agent authorization guard)', () => {
     }
   });
 
-  it('allows ADMIN and MANAGER to access any lead within their workspace', () => {
-    const lead = makeLead({ assignedToId: AGENT_1 });
-    const manager: AuthenticatedUser = {
-      id: AGENT_2,
-      email: 'mgr@a.test',
-      role: 'MANAGER',
+  it('allows the designated ADMIN to access any lead across workspaces', () => {
+    const lead = makeLead({ workspaceId: WS_B, assignedToId: PUBLIC_1 });
+    const admin: AuthenticatedUser = {
+      id: ADMIN_ID,
+      email: DESIGNATED_ADMIN_EMAIL,
+      role: 'ADMIN',
       workspaceId: WS_A,
     };
 
-    expect(assertLeadAccess(lead, manager).id).toBe(lead.id);
+    expect(assertLeadAccess(lead, admin).id).toBe(lead.id);
   });
 
-  it('allows assigned AGENT and throws 403 for unassigned AGENT in same workspace', () => {
-    const lead = makeLead({ assignedToId: AGENT_1 });
-    const assignedAgent: AuthenticatedUser = {
-      id: AGENT_1,
-      email: 'a1@a.test',
-      role: 'AGENT',
-      workspaceId: WS_A,
+  it('allows an assigned PUBLIC user (even across admin workspace) and throws 403 for unassigned or other PUBLIC users', () => {
+    const lead = makeLead({ workspaceId: WS_A, assignedToId: PUBLIC_1 });
+    const assignedPublic: AuthenticatedUser = {
+      id: PUBLIC_1,
+      email: 'alice@example.com',
+      role: 'PUBLIC',
+      workspaceId: WS_B,
     };
-    const otherAgent: AuthenticatedUser = {
-      id: AGENT_2,
-      email: 'a2@a.test',
-      role: 'AGENT',
+    const otherPublic: AuthenticatedUser = {
+      id: PUBLIC_2,
+      email: 'bob@example.com',
+      role: 'PUBLIC',
       workspaceId: WS_A,
     };
 
-    expect(assertLeadAccess(lead, assignedAgent).id).toBe(lead.id);
+    expect(assertLeadAccess(lead, assignedPublic).id).toBe(lead.id);
 
-    try {
-      assertLeadAccess(lead, otherAgent);
-      expect.unreachable('Expected ApiError(403)');
-    } catch (err: unknown) {
-      expect(err).toBeInstanceOf(ApiError);
-      if (err instanceof ApiError) {
-        expect(err.statusCode).toBe(403);
-        expect(err.code).toBe('FORBIDDEN');
+    for (const candidate of [
+      makeLead({ assignedToId: null }),
+      lead,
+    ]) {
+      try {
+        assertLeadAccess(candidate, otherPublic);
+        expect.unreachable('Expected ApiError(403)');
+      } catch (err: unknown) {
+        expect(err).toBeInstanceOf(ApiError);
+        if (err instanceof ApiError) {
+          expect(err.statusCode).toBe(403);
+          expect(err.code).toBe('FORBIDDEN');
+        }
       }
     }
   });
 });
-

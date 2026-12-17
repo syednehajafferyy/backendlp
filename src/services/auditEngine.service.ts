@@ -573,14 +573,14 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
   ): Promise<AuditExecutionResult> {
     const startedAt = Date.now();
 
-    // 1. Workspace isolation + AGENT assignment enforcement
-    const lead = await models.lead.findByIdInWorkspace(leadId, authUser.workspaceId);
+    // 1. Lead lookup + role-based ownership enforcement (ADMIN: all leads, PUBLIC: assigned leads only)
+    const lead = await models.lead.findById(leadId);
     const accessibleLead = assertLeadAccess(lead, authUser);
 
-    // 2. Role-gated cache bypass check (ADMIN & MANAGER only)
-    if (forceRefresh && authUser.role === 'AGENT') {
+    // 2. Role-gated cache bypass check (ADMIN only)
+    if (forceRefresh && authUser.role !== 'ADMIN') {
       throw ApiError.forbidden(
-        'Only ADMIN or MANAGER can force-refresh cached domain audits',
+        'Only the administrator can force-refresh cached domain audits',
         'FORBIDDEN',
       );
     }
@@ -595,7 +595,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
       if (cached) {
         const report = await models.auditReport.createAndUpdateLead({
           leadId: accessibleLead.id,
-          workspaceId: authUser.workspaceId,
+          workspaceId: accessibleLead.workspaceId,
           performanceScore: cached.performanceScore,
           seoScore: cached.seoScore,
           sslValid: cached.sslValid,
@@ -630,7 +630,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
       const shared = await existingFlight;
       const report = await models.auditReport.createAndUpdateLead({
         leadId: accessibleLead.id,
-        workspaceId: authUser.workspaceId,
+        workspaceId: accessibleLead.workspaceId,
         performanceScore: shared.payload.performanceScore,
         seoScore: shared.payload.seoScore,
         sslValid: shared.payload.sslValid,
@@ -674,7 +674,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
 
     const report = await models.auditReport.createAndUpdateLead({
       leadId: accessibleLead.id,
-      workspaceId: authUser.workspaceId,
+      workspaceId: accessibleLead.workspaceId,
       performanceScore: liveResult.payload.performanceScore,
       seoScore: liveResult.payload.seoScore,
       sslValid: liveResult.payload.sslValid,
@@ -702,8 +702,8 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
     authUser: AuthenticatedUser,
     body: BulkAuditBody,
   ): Promise<BulkAuditSummaryResult> {
-    if (authUser.role !== 'ADMIN' && authUser.role !== 'MANAGER') {
-      throw ApiError.forbidden('Only ADMIN or MANAGER can execute bulk audits', 'FORBIDDEN');
+    if (authUser.role !== 'ADMIN') {
+      throw ApiError.forbidden('Only the administrator can execute bulk audits', 'FORBIDDEN');
     }
 
     const leadIds = body.leadIds;

@@ -9,28 +9,33 @@ import {
 } from '@prisma/client';
 import { assertAllowedDatabaseTarget } from '../src/utils/dbSafety';
 
+import {
+  DESIGNATED_ADMIN_DISPLAY_NAME,
+  DESIGNATED_ADMIN_EMAIL,
+  getDesignatedAdminPasswordHash,
+} from '../src/config/roles';
+
 const BCRYPT_ROUNDS = 12;
 
 export const SEED_WORKSPACE_SLUG = 'leadpulse-demo-agency';
 
 export const SEED_CREDENTIALS = {
   admin: {
-    name: 'Amina Tariq (Admin)',
-    email: 'admin@leadpulse.local',
-    password: 'AdminPassword123!',
+    name: DESIGNATED_ADMIN_DISPLAY_NAME,
+    email: DESIGNATED_ADMIN_EMAIL,
     role: UserRole.ADMIN,
   },
-  manager: {
-    name: 'Bilal Hassan (Manager)',
+  publicPrimary: {
+    name: 'Bilal Hassan (Public)',
     email: 'manager@leadpulse.local',
     password: 'ManagerPassword123!',
-    role: UserRole.MANAGER,
+    role: UserRole.PUBLIC,
   },
-  agent: {
-    name: 'Sana Malik (Agent)',
+  publicSecondary: {
+    name: 'Sana Malik (Public)',
     email: 'agent@leadpulse.local',
     password: 'AgentPassword123!',
-    role: UserRole.AGENT,
+    role: UserRole.PUBLIC,
   },
 } as const;
 
@@ -276,15 +281,16 @@ async function seed(): Promise<void> {
       });
     }
 
-    const adminHash = await bcrypt.hash(SEED_CREDENTIALS.admin.password, BCRYPT_ROUNDS);
-    const managerHash = await bcrypt.hash(SEED_CREDENTIALS.manager.password, BCRYPT_ROUNDS);
-    const agentHash = await bcrypt.hash(SEED_CREDENTIALS.agent.password, BCRYPT_ROUNDS);
+    const adminHash = getDesignatedAdminPasswordHash();
+    const managerHash = await bcrypt.hash(SEED_CREDENTIALS.publicPrimary.password, BCRYPT_ROUNDS);
+    const agentHash = await bcrypt.hash(SEED_CREDENTIALS.publicSecondary.password, BCRYPT_ROUNDS);
 
     const admin = await prisma.user.upsert({
       where: { email: SEED_CREDENTIALS.admin.email },
       update: {
         name: SEED_CREDENTIALS.admin.name,
         role: SEED_CREDENTIALS.admin.role,
+        passwordHash: adminHash,
         isActive: true,
       },
       create: {
@@ -298,35 +304,35 @@ async function seed(): Promise<void> {
     });
 
     const manager = await prisma.user.upsert({
-      where: { email: SEED_CREDENTIALS.manager.email },
+      where: { email: SEED_CREDENTIALS.publicPrimary.email },
       update: {
-        name: SEED_CREDENTIALS.manager.name,
-        role: SEED_CREDENTIALS.manager.role,
+        name: SEED_CREDENTIALS.publicPrimary.name,
+        role: SEED_CREDENTIALS.publicPrimary.role,
         isActive: true,
       },
       create: {
         workspaceId: workspace.id,
-        name: SEED_CREDENTIALS.manager.name,
-        email: SEED_CREDENTIALS.manager.email,
+        name: SEED_CREDENTIALS.publicPrimary.name,
+        email: SEED_CREDENTIALS.publicPrimary.email,
         passwordHash: managerHash,
-        role: SEED_CREDENTIALS.manager.role,
+        role: SEED_CREDENTIALS.publicPrimary.role,
         isActive: true,
       },
     });
 
     const agent = await prisma.user.upsert({
-      where: { email: SEED_CREDENTIALS.agent.email },
+      where: { email: SEED_CREDENTIALS.publicSecondary.email },
       update: {
-        name: SEED_CREDENTIALS.agent.name,
-        role: SEED_CREDENTIALS.agent.role,
+        name: SEED_CREDENTIALS.publicSecondary.name,
+        role: SEED_CREDENTIALS.publicSecondary.role,
         isActive: true,
       },
       create: {
         workspaceId: workspace.id,
-        name: SEED_CREDENTIALS.agent.name,
-        email: SEED_CREDENTIALS.agent.email,
+        name: SEED_CREDENTIALS.publicSecondary.name,
+        email: SEED_CREDENTIALS.publicSecondary.email,
         passwordHash: agentHash,
-        role: SEED_CREDENTIALS.agent.role,
+        role: SEED_CREDENTIALS.publicSecondary.role,
         isActive: true,
       },
     });

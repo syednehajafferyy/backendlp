@@ -60,7 +60,7 @@ export interface ApiV1Routers {
 export function createV1Routers(deps: ApiV1RouterDependencies): ApiV1Routers {
   const apiRouter = Router();
 
-  const authenticate = createAuthMiddleware(deps.env.JWT_ACCESS_SECRET);
+  const authenticate = createAuthMiddleware(deps.env.JWT_ACCESS_SECRET, deps.models.user);
   const authRateLimiter = createAuthRateLimiter({
     redis: deps.redis,
     enabled: deps.env.RATE_LIMIT_ENABLED,

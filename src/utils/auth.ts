@@ -14,7 +14,7 @@ export const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const REFRESH_COOKIE_NAME = 'lp_refresh_token' as const;
 export const REFRESH_COOKIE_PATH = '/api/v1/auth' as const;
 
-const userRoleSchema = z.enum(['ADMIN', 'MANAGER', 'AGENT']);
+const userRoleSchema = z.enum(['ADMIN', 'PUBLIC']);
 
 const accessTokenPayloadSchema = z.object({
   sub: z.string().uuid(),

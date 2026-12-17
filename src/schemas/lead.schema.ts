@@ -196,8 +196,15 @@ export const updateLeadBodySchema = z
     message: 'At least one updatable field must be provided',
   });
 
+export const assignLeadBodySchema = z
+  .object({
+    assignedToId: z.string().uuid('assignedToId must be a valid UUID').nullable(),
+  })
+  .strict();
+
 export type LeadIdParams = z.infer<typeof leadIdParamsSchema>;
 export type ListLeadsQuery = z.infer<typeof listLeadsQuerySchema>;
 export type CreateLeadBody = z.infer<typeof createLeadBodySchema>;
 export type UpdateLeadBody = z.infer<typeof updateLeadBodySchema>;
+export type AssignLeadBody = z.infer<typeof assignLeadBodySchema>;
 

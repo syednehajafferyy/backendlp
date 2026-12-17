@@ -217,14 +217,14 @@ export function createMailService(deps: MailServiceDependencies) {
       leadId: string,
       body: SendEmailBody = {},
     ): Promise<SendAuditEmailResult> {
-      // 1. Workspace isolation + AGENT assignment enforcement
-      const lead = await models.lead.findByIdInWorkspace(leadId, authUser.workspaceId);
+      // 1. Role-based lead ownership enforcement (ADMIN: all leads, PUBLIC: assigned leads only)
+      const lead = await models.lead.findById(leadId);
       const accessibleLead = assertLeadAccess(lead, authUser);
 
       // 2. Require at least one persisted AuditReport before sending outreach email
       const latestAudit = await models.auditReport.findLatestByLeadInWorkspace(
         accessibleLead.id,
-        authUser.workspaceId,
+        accessibleLead.workspaceId,
       );
       if (!latestAudit) {
         throw ApiError.badRequest(
@@ -289,13 +289,9 @@ export function createMailService(deps: MailServiceDependencies) {
         );
       }
 
-      const updatedLead = await models.lead.updateInWorkspace(
-        accessibleLead.id,
-        authUser.workspaceId,
-        {
-          status: LeadStatus.CONTACTED,
-        },
-      );
+      const updatedLead = await models.lead.updateById(accessibleLead.id, {
+        status: LeadStatus.CONTACTED,
+      });
 
       if (!updatedLead) {
         throw ApiError.notFound('Lead not found', 'LEAD_NOT_FOUND');

@@ -6,6 +6,7 @@ import {
   getValidatedQuery,
 } from '../middlewares/validate.middleware';
 import {
+  assignLeadBodySchema,
   createLeadBodySchema,
   leadIdParamsSchema,
   listLeadsQuerySchema,
@@ -54,6 +55,18 @@ export function createLeadController(leadService: LeadService) {
       const params = getValidatedParams(req, leadIdParamsSchema);
       const body = getValidatedBody(req, updateLeadBodySchema);
       const lead = await leadService.updateLead(authUser, params.id, body);
+
+      res.status(200).json({
+        success: true,
+        data: lead,
+      });
+    },
+
+    assign: async (req: Request, res: Response): Promise<void> => {
+      const authUser = requireAuthUser(req);
+      const params = getValidatedParams(req, leadIdParamsSchema);
+      const body = getValidatedBody(req, assignLeadBodySchema);
+      const lead = await leadService.assignLead(authUser, params.id, body.assignedToId);
 
       res.status(200).json({
         success: true,

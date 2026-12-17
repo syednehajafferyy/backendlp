@@ -6,6 +6,7 @@ import {
   type UserRole,
   type Workspace,
 } from '@prisma/client';
+import { resolveAuthoritativeUserRole } from '../config/roles';
 
 export interface PublicUserDto {
   readonly id: string;
@@ -43,7 +44,7 @@ export function toPublicUserDto(user: PublicUserRecord): PublicUserDto {
     workspaceId: user.workspaceId,
     name: user.name,
     email: user.email,
-    role: user.role,
+    role: resolveAuthoritativeUserRole(user.email, user.role),
     isActive: user.isActive,
     createdAt: user.createdAt.toISOString(),
     updatedAt: user.updatedAt.toISOString(),
@@ -99,6 +100,21 @@ export function createUserModel(prisma: PrismaClient) {
         where: { workspaceId, isActive: true },
         select: PUBLIC_USER_SELECT,
         orderBy: [{ role: 'asc' }, { name: 'asc' }],
+      });
+    },
+
+    async listAllActive(): Promise<PublicUserRecord[]> {
+      return prisma.user.findMany({
+        where: { isActive: true },
+        select: PUBLIC_USER_SELECT,
+        orderBy: [{ role: 'asc' }, { name: 'asc' }],
+      });
+    },
+
+    async findActiveById(id: string): Promise<PublicUserRecord | null> {
+      return prisma.user.findFirst({
+        where: { id, isActive: true },
+        select: PUBLIC_USER_SELECT,
       });
     },
 

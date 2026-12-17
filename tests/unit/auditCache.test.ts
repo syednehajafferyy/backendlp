@@ -281,10 +281,10 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
   const wsId = '11111111-1111-4111-8111-111111111111';
   const leadId = '22222222-2222-4222-8222-222222222222';
   const userId = '33333333-3333-4333-8333-333333333333';
-  const managerUser: AuthenticatedUser = {
+  const adminUser: AuthenticatedUser = {
     id: userId,
-    email: 'manager@cache.test',
-    role: 'MANAGER',
+    email: 'syednehajaffery.tms@gmail.com',
+    role: 'ADMIN',
     workspaceId: wsId,
   };
 
@@ -310,9 +310,12 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     const models: ModelsRegistry = {
       lead: {
         listInWorkspace: vi.fn(),
+        findById: vi.fn(async () => leadRecord),
         findByIdInWorkspace: vi.fn(async () => leadRecord),
         createInWorkspace: vi.fn(),
+        updateById: vi.fn(),
         updateInWorkspace: vi.fn(),
+        deleteById: vi.fn(),
         deleteInWorkspace: vi.fn(),
       },
       workspace: {
@@ -361,7 +364,9 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
         findPublicById: vi.fn(),
         findByIdWithWorkspace: vi.fn(),
         findByIdInWorkspace: vi.fn(),
+        findActiveById: vi.fn(),
         listInWorkspace: vi.fn(),
+        listAllActive: vi.fn(),
         createInWorkspace: vi.fn(),
         createWorkspaceAndAdmin: vi.fn(),
       },
@@ -446,7 +451,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     });
 
     // 1. Cold miss -> live v2 audit, writes Redis EX 86400, charges 1 credit
-    const first = await service.runSingleAudit(managerUser, leadId, false);
+    const first = await service.runSingleAudit(adminUser, leadId, false);
     expect(first.fromCache).toBe(false);
     expect(first.creditCharged).toBe(1);
     expect(getCredits()).toBe(4);
@@ -467,7 +472,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     const originalAuditedAt = firstRaw.auditedAt;
 
     // 2. Warm hit -> 0 external calls, 0 credits deducted, original auditedAt preserved
-    const second = await service.runSingleAudit(managerUser, leadId, false);
+    const second = await service.runSingleAudit(adminUser, leadId, false);
     expect(second.fromCache).toBe(true);
     expect(second.creditCharged).toBe(0);
     expect(getCredits()).toBe(4);
@@ -479,7 +484,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     );
 
     // 3. Force Refresh -> bypasses cache and runs fresh audit
-    const forced = await service.runSingleAudit(managerUser, leadId, true);
+    const forced = await service.runSingleAudit(adminUser, leadId, true);
     expect(forced.fromCache).toBe(false);
     expect(forced.creditCharged).toBe(1);
     expect(getCredits()).toBe(3);
@@ -488,7 +493,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
 
     // 4. Advance clock past 24h -> cache expires -> fresh live audit runs
     redisFixture.advanceTimeMs(86_401 * 1000);
-    const afterExpiry = await service.runSingleAudit(managerUser, leadId, false);
+    const afterExpiry = await service.runSingleAudit(adminUser, leadId, false);
     expect(afterExpiry.fromCache).toBe(false);
     expect(afterExpiry.creditCharged).toBe(1);
     expect(getCredits()).toBe(2);
@@ -554,13 +559,13 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     });
 
     // Corrupt cache entry must be evicted and recomputed live
-    const recovered = await service.runSingleAudit(managerUser, leadId, false);
+    const recovered = await service.runSingleAudit(adminUser, leadId, false);
     expect(recovered.fromCache).toBe(false);
     expect(redisFixture.manager.client.del).toHaveBeenCalledWith('audit:v2:domain:acme-school.org');
 
     // When Redis goes down, engine MUST NOT falsely report fromCache: true
     redisFixture.setReady(false);
-    const degraded = await service.runSingleAudit(managerUser, leadId, false);
+    const degraded = await service.runSingleAudit(adminUser, leadId, false);
     expect(degraded.fromCache).toBe(false);
     expect(degraded.creditCharged).toBe(1);
   });
@@ -626,7 +631,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
       geminiAnalyzer: mockGemini,
     });
 
-    const invalidSslResult = await invalidSslService.runSingleAudit(managerUser, leadId, true);
+    const invalidSslResult = await invalidSslService.runSingleAudit(adminUser, leadId, true);
     expect(snapshotSpy).toHaveBeenLastCalledWith(expect.anything(), 'http');
     expect(invalidSslResult.report.sslValid).toBe(false);
 
@@ -656,7 +661,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
       geminiAnalyzer: mockGemini,
     });
 
-    const validSslResult = await validSslService.runSingleAudit(managerUser, leadId, true);
+    const validSslResult = await validSslService.runSingleAudit(adminUser, leadId, true);
     expect(snapshotSpy).toHaveBeenLastCalledWith(expect.anything(), 'https');
     expect(validSslResult.report.sslValid).toBe(true);
     // Valid SSL + strong PageSpeed must score strictly higher than broken SSL
@@ -729,7 +734,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
     });
 
     await expect(
-      insufficientService.runSingleAudit(managerUser, leadId, true),
+      insufficientService.runSingleAudit(adminUser, leadId, true),
     ).rejects.toMatchObject({
       statusCode: 422,
       code: 'INSUFFICIENT_WEBSITE_CONTENT',
@@ -779,7 +784,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
       }),
     });
 
-    const resilientResult = await failingGeminiService.runSingleAudit(managerUser, leadId, true);
+    const resilientResult = await failingGeminiService.runSingleAudit(adminUser, leadId, true);
     expect(resilientResult.status).toBe('AUDITED');
     expect(resilientResult.opportunityScore).toBeGreaterThan(50);
     expect(getCredits()).toBe(4);

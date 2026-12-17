@@ -70,7 +70,7 @@ describe('Auth cryptographic, JWT, and cookie helpers', () => {
       {
         sub: crypto.randomUUID(),
         email: 'expired@leadpulse.local',
-        role: 'AGENT',
+        role: 'PUBLIC',
         workspaceId: crypto.randomUUID(),
       },
       TEST_ACCESS_SECRET,

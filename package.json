@@ -8,7 +8,8 @@
     "postinstall": "prisma generate",
     "dev": "tsx watch src/server.ts",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
-    "build": "prisma generate && tsc -p tsconfig.json",
+    "build": "node scripts/vercel-build.mjs",
+    "vercel-build": "node scripts/vercel-build.mjs",
     "start": "node dist/server.js",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -16,6 +17,7 @@
     "db:verify-target": "tsx prisma/verify-db-target.ts",
     "db:migrate": "tsx prisma/verify-db-target.ts && prisma migrate deploy",
     "db:migrate:prod": "prisma migrate deploy",
+    "db:ensure-admin": "tsx prisma/ensure-single-admin.ts",
     "db:migrate:dev": "tsx prisma/verify-db-target.ts && prisma migrate dev",
     "db:seed": "tsx prisma/seed.ts"
   },

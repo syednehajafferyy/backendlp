@@ -9,6 +9,7 @@ import {
   sendEmailBodySchema,
 } from '../schemas/audit.schema';
 import {
+  assignLeadBodySchema,
   createLeadBodySchema,
   leadIdParamsSchema,
   listLeadsQuerySchema,
@@ -30,14 +31,14 @@ export function createLeadRouter(deps: LeadRouterDependencies): Router {
 
   router.get(
     '/',
-    authorizeRoles('ADMIN', 'MANAGER', 'AGENT'),
+    authorizeRoles('ADMIN', 'PUBLIC'),
     validate({ query: listLeadsQuerySchema }),
     asyncHandler(deps.controller.list),
   );
 
   router.post(
     '/',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     validate({ body: createLeadBodySchema }),
     asyncHandler(deps.controller.create),
   );
@@ -45,7 +46,7 @@ export function createLeadRouter(deps: LeadRouterDependencies): Router {
   // Static route MUST be registered before /:id param routes
   router.post(
     '/bulk-audit',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN'),
     deps.auditRateLimiter,
     validate({ body: bulkAuditBodySchema }),
     asyncHandler(deps.auditController.runBulkAudit),
@@ -53,16 +54,24 @@ export function createLeadRouter(deps: LeadRouterDependencies): Router {
 
   router.get(
     '/:id',
-    authorizeRoles('ADMIN', 'MANAGER', 'AGENT'),
+    authorizeRoles('ADMIN', 'PUBLIC'),
     validate({ params: leadIdParamsSchema }),
     asyncHandler(deps.controller.getById),
   );
 
   router.patch(
     '/:id',
-    authorizeRoles('ADMIN', 'MANAGER'),
+    authorizeRoles('ADMIN', 'PUBLIC'),
     validate({ params: leadIdParamsSchema, body: updateLeadBodySchema }),
     asyncHandler(deps.controller.update),
+  );
+
+  // Dedicated ADMIN-only lead assignment / reassignment endpoint
+  router.patch(
+    '/:id/assign',
+    authorizeRoles('ADMIN'),
+    validate({ params: leadIdParamsSchema, body: assignLeadBodySchema }),
+    asyncHandler(deps.controller.assign),
   );
 
   router.delete(
@@ -74,7 +83,7 @@ export function createLeadRouter(deps: LeadRouterDependencies): Router {
 
   router.post(
     '/:id/run-audit',
-    authorizeRoles('ADMIN', 'MANAGER', 'AGENT'),
+    authorizeRoles('ADMIN', 'PUBLIC'),
     deps.auditRateLimiter,
     validate({ params: leadIdParamsSchema, query: runAuditQuerySchema }),
     asyncHandler(deps.auditController.runSingleAudit),
@@ -82,7 +91,7 @@ export function createLeadRouter(deps: LeadRouterDependencies): Router {
 
   router.post(
     '/:id/send-email',
-    authorizeRoles('ADMIN', 'MANAGER', 'AGENT'),
+    authorizeRoles('ADMIN', 'PUBLIC'),
     validate({ params: leadIdParamsSchema, body: sendEmailBodySchema }),
     asyncHandler(deps.auditController.sendAuditEmail),
   );
