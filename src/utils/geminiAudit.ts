@@ -150,15 +150,17 @@ const GEMINI_RESPONSE_SCHEMA = {
 const SYSTEM_INSTRUCTION = [
   'You are a senior B2B website auditor analyzing REAL extracted website HTML elements, visible text, and independently measured SSL/HTTP technical data.',
   'STRICT RULES:',
-  '1. Analyze SEO, content clarity, UX structure, accessibility, conversion readiness, and trust/security strictly from the supplied website data.',
-  '2. EVERY finding MUST cite concrete, verifiable evidence directly from the provided extracted website data or measured SSL/HTTP probe.',
+  '1. Analyze SEO, content clarity, UX structure, accessibility, conversion readiness, and trust/security strictly from verified extracted data and measured SSL/HTTP signals.',
+  '2. EVERY finding MUST cite concrete, verifiable evidence directly from the provided verified data or measured SSL/HTTP probe.',
   '3. Include a clear explanation of business/user impact and a concrete, actionable recommendation for each finding.',
-  '4. NEVER invent, estimate, or reference Google Lighthouse scores, PageSpeed scores, or Core Web Vitals (FCP/LCP/CLS/TBT).',
-  '5. If the fetched page appears to be a hosting error, parked domain, or placeholder page, state that honestly and directly.',
-  '6. Craft a personalized B2B outreachAngle grounded strictly in the observed findings.',
-  `7. Return between ${MIN_GEMINI_FINDINGS} and ${MAX_GEMINI_FINDINGS} highest-priority findings ordered by severity (HIGH first, then MEDIUM, then LOW) and at most ${MAX_GEMINI_STRENGTHS} concise strengths.`,
-  '8. Keep all text fields concise and well within schema limits (summary <= 1500 chars; businessContext <= 800 chars; outreachAngle <= 1000 chars; title <= 240 chars; evidence/recommendation <= 800 chars; explanation <= 1000 chars; each strength <= 500 chars).',
-  '9. Return valid JSON matching the requested schema with no markdown code fences.',
+  '4. NEVER invent, estimate, or reference Google Lighthouse scores, PageSpeed scores, or Core Web Vitals (FCP/LCP/CLS/TBT). If performance metrics require Lighthouse/PageSpeed, note them as unavailable rather than inventing figures.',
+  '5. NEVER claim an element (such as H1-H6 headings, links, images, alt text, forms, or copy) is missing when extractionQuality indicates domInspectable is false, truncated is true, or the element is listed in uninspectableElements or marked NOT_INSPECTABLE. Clearly distinguish confirmed issues from elements that could not be inspected (e.g., due to client-side JavaScript rendering or HTML truncation).',
+  '6. If the fetched page appears to be a client-side JavaScript SPA shell (jsRenderedShell=true), evaluate only the verified head metadata, SSL/HTTP measurements, and the SEO/crawlability implications of client-side rendering without falsely claiming body headings, images, or links do not exist.',
+  '7. If the fetched page appears to be a hosting error, parked domain, or placeholder page, state that honestly and directly.',
+  '8. Craft a personalized B2B outreachAngle grounded strictly in confirmed findings.',
+  `9. Return between ${MIN_GEMINI_FINDINGS} and ${MAX_GEMINI_FINDINGS} highest-priority findings ordered by severity (HIGH first, then MEDIUM, then LOW) and at most ${MAX_GEMINI_STRENGTHS} concise strengths.`,
+  '10. Keep all text fields concise and well within schema limits (summary <= 1500 chars; businessContext <= 800 chars; outreachAngle <= 1000 chars; title <= 240 chars; evidence/recommendation <= 800 chars; explanation <= 1000 chars; each strength <= 500 chars).',
+  '11. Return valid JSON matching the requested schema with no markdown code fences.',
 ].join('\n');
 
 const SEVERITY_PRIORITY: Readonly<Record<GeminiAuditFinding['severity'], number>> = {
@@ -275,8 +277,78 @@ function buildGeminiEndpointUrl(model: string): string {
 }
 
 function buildUserPromptPayload(input: GeminiAuditInput): string {
+  const domInspectable = input.snapshot.domInspectable !== false;
+  const extractionQuality = {
+    status: input.snapshot.extractionQuality ?? 'COMPLETE_HTML',
+    decodedOk: input.snapshot.decodedOk !== false,
+    htmlDetected: input.snapshot.htmlDetected !== false,
+    truncated: input.snapshot.truncated ?? false,
+    domInspectable,
+    jsRenderedShell: input.snapshot.jsRenderedShell ?? false,
+    charset: input.snapshot.charset ?? null,
+    contentEncoding: input.snapshot.contentEncoding ?? null,
+    warnings: input.snapshot.extractionWarnings ?? [],
+    uninspectableElements: input.snapshot.uninspectableElements ?? [],
+  };
+
+  const verifiedHeadMetadata = {
+    finalUrl: input.snapshot.finalUrl,
+    httpStatus: input.snapshot.httpStatus,
+    contentType: input.snapshot.contentType,
+    bytesRead: input.snapshot.bytesRead,
+    decompressedBytes: input.snapshot.decompressedBytes ?? input.snapshot.bytesRead,
+    title: input.snapshot.title,
+    metaDescription: input.snapshot.metaDescription,
+    lang: input.snapshot.lang,
+    hasViewportMeta: input.snapshot.hasViewportMeta,
+    hasCanonicalLink: input.snapshot.hasCanonicalLink,
+    hasStructuredData: input.snapshot.hasStructuredData,
+  };
+
+  const extractedBodyDomSignals = domInspectable
+    ? {
+        inspectable: true,
+        truncated: input.snapshot.truncated ?? false,
+        h1Count: input.snapshot.h1Count,
+        h2Count: input.snapshot.h2Count,
+        h3Count: input.snapshot.h3Count,
+        h4Count: input.snapshot.h4Count ?? 0,
+        h5Count: input.snapshot.h5Count ?? 0,
+        h6Count: input.snapshot.h6Count ?? 0,
+        h1Headings: input.snapshot.h1Headings,
+        h2Headings: input.snapshot.h2Headings,
+        h3Headings: input.snapshot.h3Headings,
+        h4Headings: input.snapshot.h4Headings ?? [],
+        h5Headings: input.snapshot.h5Headings ?? [],
+        h6Headings: input.snapshot.h6Headings ?? [],
+        wordCount: input.snapshot.wordCount,
+        linkCount: input.snapshot.linkCount,
+        internalLinkCount: input.snapshot.internalLinkCount,
+        externalLinkCount: input.snapshot.externalLinkCount,
+        sampleLinks: input.snapshot.sampleLinks,
+        imageCount: input.snapshot.imageCount,
+        imagesMissingAlt: input.snapshot.imagesMissingAlt,
+        formCount: input.snapshot.formCount,
+        hasContactForm: input.snapshot.hasContactForm,
+        hasMailtoLink: input.snapshot.hasMailtoLink,
+        hasTelLink: input.snapshot.hasTelLink,
+        visibleTextExcerpt: input.snapshot.textExcerpt,
+      }
+    : {
+        inspectable: false,
+        reason:
+          input.snapshot.extractionWarnings?.[0] ??
+          'Rendered body DOM could not be inspected from static HTML without JavaScript execution.',
+        headings: 'NOT_INSPECTABLE',
+        links: 'NOT_INSPECTABLE',
+        images: 'NOT_INSPECTABLE',
+        forms: 'NOT_INSPECTABLE',
+        visibleText: 'NOT_INSPECTABLE',
+      };
+
   const structuredInput = {
     hostname: input.hostname,
+    extractionQuality,
     independentlyMeasuredTechnicalData: {
       finalUrl: input.probe.finalUrl,
       sslValid: input.probe.sslValid,
@@ -289,39 +361,11 @@ function buildUserPromptPayload(input: GeminiAuditInput): string {
       redirectChain: input.probe.redirectChain,
       httpError: input.probe.httpError,
     },
-    extractedWebsiteData: {
-      finalUrl: input.snapshot.finalUrl,
-      httpStatus: input.snapshot.httpStatus,
-      contentType: input.snapshot.contentType,
-      bytesRead: input.snapshot.bytesRead,
-      title: input.snapshot.title,
-      metaDescription: input.snapshot.metaDescription,
-      lang: input.snapshot.lang,
-      h1Count: input.snapshot.h1Count,
-      h2Count: input.snapshot.h2Count,
-      h3Count: input.snapshot.h3Count,
-      h1Headings: input.snapshot.h1Headings,
-      h2Headings: input.snapshot.h2Headings,
-      h3Headings: input.snapshot.h3Headings,
-      wordCount: input.snapshot.wordCount,
-      linkCount: input.snapshot.linkCount,
-      internalLinkCount: input.snapshot.internalLinkCount,
-      externalLinkCount: input.snapshot.externalLinkCount,
-      sampleLinks: input.snapshot.sampleLinks,
-      imageCount: input.snapshot.imageCount,
-      imagesMissingAlt: input.snapshot.imagesMissingAlt,
-      formCount: input.snapshot.formCount,
-      hasContactForm: input.snapshot.hasContactForm,
-      hasMailtoLink: input.snapshot.hasMailtoLink,
-      hasTelLink: input.snapshot.hasTelLink,
-      hasViewportMeta: input.snapshot.hasViewportMeta,
-      hasCanonicalLink: input.snapshot.hasCanonicalLink,
-      hasStructuredData: input.snapshot.hasStructuredData,
-      visibleTextExcerpt: input.snapshot.textExcerpt,
-    },
+    verifiedHeadMetadata,
+    extractedBodyDomSignals,
   };
 
-  return `Perform a grounded website audit using ONLY the following extracted website data and independently measured SSL/HTTP technical signals. Return structured JSON:\n${JSON.stringify(structuredInput)}`;
+  return `Perform a grounded website audit using ONLY the verified extracted website data and independently measured SSL/HTTP technical signals below. Never treat NOT_INSPECTABLE or uninspectableElements as missing website elements. Return structured JSON:\n${JSON.stringify(structuredInput)}`;
 }
 
 const geminiApiEnvelopeSchema = z.object({
@@ -410,6 +454,19 @@ export async function analyzeWebsiteWithGemini(
 
   if (!apiKey) {
     return createUnavailableGeminiAnalysis();
+  }
+
+  if (
+    input.snapshot.decodedOk === false ||
+    input.snapshot.htmlDetected === false ||
+    input.snapshot.botBlocked === true
+  ) {
+    return createSkippedGeminiAnalysis(
+      input.snapshot.insufficientReason ??
+        input.snapshot.extractionWarnings?.[0] ??
+        'Website response failed extraction quality validation and cannot be safely analyzed.',
+      model,
+    );
   }
 
   if (!input.snapshot.sufficientContent) {

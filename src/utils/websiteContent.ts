@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import type { LookupFunction } from 'node:net';
+import type { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import { ApiError } from './ApiError';
 import {
@@ -12,13 +13,22 @@ import {
 
 export const DEFAULT_CONTENT_TIMEOUT_MS = 8_000;
 export const MAX_CONTENT_REDIRECTS = 3;
-export const MAX_HTML_BYTES = 262_144; // 256 KB
-export const MAX_DECOMPRESSED_BYTES = 524_288; // 512 KB zip-bomb ceiling
+export const MAX_HTML_BYTES = 524_288; // 512 KB compressed / wire ceiling
+export const MAX_DECOMPRESSED_BYTES = 2_097_152; // 2 MB decompressed HTML zip-bomb ceiling
 export const MAX_TEXT_EXCERPT_CHARS = 4_000;
 export const MIN_SUFFICIENT_TEXT_CHARS = 80;
 export const MIN_SUFFICIENT_WORDS = 12;
 
 const REDIRECT_STATUS_CODES = new Set<number>([301, 302, 303, 307, 308]);
+
+export type ExtractionQualityStatus =
+  | 'COMPLETE_HTML'
+  | 'PARTIAL_HTML'
+  | 'JS_RENDERED_SHELL'
+  | 'BOT_BLOCKED'
+  | 'DECODE_FAILED'
+  | 'NON_HTML'
+  | 'UNREACHABLE';
 
 export interface WebsiteContentSummary {
   readonly finalUrl: string;
@@ -31,6 +41,9 @@ export interface WebsiteContentSummary {
   readonly h1Count: number;
   readonly h2Count: number;
   readonly h3Count: number;
+  readonly h4Count?: number;
+  readonly h5Count?: number;
+  readonly h6Count?: number;
   readonly wordCount: number;
   readonly linkCount: number;
   readonly internalLinkCount: number;
@@ -47,12 +60,27 @@ export interface WebsiteContentSummary {
   readonly sufficientContent: boolean;
   readonly insufficientReason: string | null;
   readonly fetchError: string | null;
+  readonly charset?: string | null;
+  readonly contentEncoding?: string | null;
+  readonly decompressedBytes?: number;
+  readonly truncated?: boolean;
+  readonly decodedOk?: boolean;
+  readonly htmlDetected?: boolean;
+  readonly botBlocked?: boolean;
+  readonly jsRenderedShell?: boolean;
+  readonly domInspectable?: boolean;
+  readonly extractionQuality?: ExtractionQualityStatus;
+  readonly extractionWarnings?: ReadonlyArray<string>;
+  readonly uninspectableElements?: ReadonlyArray<string>;
 }
 
 export interface WebsiteContentSnapshot extends WebsiteContentSummary {
   readonly h1Headings: ReadonlyArray<string>;
   readonly h2Headings: ReadonlyArray<string>;
   readonly h3Headings: ReadonlyArray<string>;
+  readonly h4Headings?: ReadonlyArray<string>;
+  readonly h5Headings?: ReadonlyArray<string>;
+  readonly h6Headings?: ReadonlyArray<string>;
   readonly sampleLinks: ReadonlyArray<string>;
   readonly textExcerpt: string;
 }
@@ -63,6 +91,12 @@ export interface SingleContentHopResult {
   readonly contentType: string | null;
   readonly body: string;
   readonly bytesRead: number;
+  readonly charset?: string | null;
+  readonly contentEncoding?: string | null;
+  readonly decompressedBytes?: number;
+  readonly truncated?: boolean;
+  readonly decodedOk?: boolean;
+  readonly decodeError?: string | null;
 }
 
 export interface FetchWebsiteSnapshotOptions {
@@ -70,11 +104,13 @@ export interface FetchWebsiteSnapshotOptions {
   readonly timeoutMs?: number;
   readonly maxRedirects?: number;
   readonly maxBytes?: number;
+  readonly maxDecompressedBytes?: number;
   readonly dnsLookup?: DnsLookupFn;
   readonly singleContentHopImpl?: (
     target: ValidatedResolvedHost,
     timeoutMs: number,
     maxBytes: number,
+    maxDecompressedBytes?: number,
   ) => Promise<SingleContentHopResult>;
 }
 
@@ -132,6 +168,245 @@ function stripTags(input: string): string {
   return normalizeWhitespace(input.replace(/<[^>]+>/g, ' '));
 }
 
+export function extractCharsetFromContentType(rawContentType: string | null | undefined): string | null {
+  if (!rawContentType) return null;
+  const match = /\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(rawContentType);
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim().toLowerCase();
+  return raw.length > 0 ? raw : null;
+}
+
+function sniffCharsetFromHtmlPrefix(buffer: Buffer): string | null {
+  // Check UTF-16 BOMs first
+  if (buffer.length >= 2) {
+    if (buffer[0] === 0xff && buffer[1] === 0xfe) return 'utf-16le';
+    if (buffer[0] === 0xfe && buffer[1] === 0xff) return 'utf-16be';
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return 'utf-8';
+  }
+
+  const prefix = buffer.subarray(0, Math.min(buffer.length, 4096)).toString('latin1');
+  const directMeta = /<meta\b[^>]*\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`/;]+))/i.exec(
+    prefix,
+  );
+  const directValue = (directMeta?.[1] ?? directMeta?.[2] ?? directMeta?.[3] ?? '')
+    .trim()
+    .toLowerCase();
+  if (directValue.length > 0) {
+    return directValue;
+  }
+
+  const httpEquivMeta = /<meta\b[^>]*\bcontent\s*=\s*["'][^"']*\bcharset\s*=\s*([^\s;"']+)/i.exec(
+    prefix,
+  );
+  const httpEquivValue = (httpEquivMeta?.[1] ?? '').trim().toLowerCase();
+  return httpEquivValue.length > 0 ? httpEquivValue : null;
+}
+
+export function decodeHtmlBuffer(
+  buffer: Buffer,
+  headerCharset: string | null = null,
+): { readonly text: string; readonly charset: string } {
+  const candidate = (headerCharset ?? sniffCharsetFromHtmlPrefix(buffer) ?? 'utf-8')
+    .trim()
+    .toLowerCase();
+  const normalizedLabel =
+    candidate === 'utf8'
+      ? 'utf-8'
+      : candidate === 'latin1' || candidate === 'latin-1'
+        ? 'windows-1252'
+        : candidate;
+
+  try {
+    const decoder = new TextDecoder(normalizedLabel, { fatal: false });
+    return {
+      text: decoder.decode(buffer),
+      charset: decoder.encoding || normalizedLabel,
+    };
+  } catch {
+    const fallbackDecoder = new TextDecoder('utf-8', { fatal: false });
+    return {
+      text: fallbackDecoder.decode(buffer),
+      charset: 'utf-8',
+    };
+  }
+}
+
+function isGzipMagicBuffer(buffer: Buffer): boolean {
+  return buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
+}
+
+/**
+ * Pure helper to decompress a raw response buffer with strict output ceiling
+ * and NO silent fallback to UTF-8 binary gibberish when decompression fails.
+ */
+export function decodeResponseBuffer(
+  rawBuffer: Buffer,
+  encodingHeader: string | undefined,
+  headerCharset: string | null = null,
+  maxDecompressedBytes: number = MAX_DECOMPRESSED_BYTES,
+): {
+  readonly text: string;
+  readonly charset: string | null;
+  readonly decompressedBytes: number;
+  readonly decodedOk: boolean;
+  readonly decodeError: string | null;
+} {
+  const rawEncoding = (encodingHeader ?? '').trim().toLowerCase();
+  const encoding = rawEncoding.split(',')[0]?.trim() ?? '';
+
+  if (encoding === '' || encoding === 'identity') {
+    // Handle misconfigured servers sending gzip bytes without Content-Encoding header
+    if (isGzipMagicBuffer(rawBuffer)) {
+      try {
+        const inflated = zlib.gunzipSync(rawBuffer, { maxOutputLength: maxDecompressedBytes });
+        const decoded = decodeHtmlBuffer(inflated, headerCharset);
+        return {
+          text: decoded.text,
+          charset: decoded.charset,
+          decompressedBytes: inflated.length,
+          decodedOk: true,
+          decodeError: null,
+        };
+      } catch (err: unknown) {
+        return {
+          text: '',
+          charset: null,
+          decompressedBytes: 0,
+          decodedOk: false,
+          decodeError: `Received compressed gzip payload without valid decompression: ${
+            err instanceof Error ? err.message : 'decompression failed'
+          }`,
+        };
+      }
+    }
+
+    const decoded = decodeHtmlBuffer(rawBuffer, headerCharset);
+    return {
+      text: decoded.text,
+      charset: decoded.charset,
+      decompressedBytes: rawBuffer.length,
+      decodedOk: true,
+      decodeError: null,
+    };
+  }
+
+  try {
+    let decompressed: Buffer;
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      decompressed = zlib.gunzipSync(rawBuffer, { maxOutputLength: maxDecompressedBytes });
+    } else if (encoding === 'deflate') {
+      try {
+        decompressed = zlib.inflateSync(rawBuffer, { maxOutputLength: maxDecompressedBytes });
+      } catch {
+        decompressed = zlib.inflateRawSync(rawBuffer, { maxOutputLength: maxDecompressedBytes });
+      }
+    } else if (encoding === 'br') {
+      decompressed = zlib.brotliDecompressSync(rawBuffer, {
+        maxOutputLength: maxDecompressedBytes,
+      });
+    } else {
+      return {
+        text: '',
+        charset: null,
+        decompressedBytes: 0,
+        decodedOk: false,
+        decodeError: `Unsupported HTTP Content-Encoding "${encoding}" cannot be decoded safely`,
+      };
+    }
+
+    const decoded = decodeHtmlBuffer(decompressed, headerCharset);
+    return {
+      text: decoded.text,
+      charset: decoded.charset,
+      decompressedBytes: decompressed.length,
+      decodedOk: true,
+      decodeError: null,
+    };
+  } catch (err: unknown) {
+    return {
+      text: '',
+      charset: null,
+      decompressedBytes: 0,
+      decodedOk: false,
+      decodeError: `Failed to decompress "${encoding}" HTTP response: ${
+        err instanceof Error ? err.message : 'invalid compressed stream'
+      }`,
+    };
+  }
+}
+
+function looksLikeBinaryOrCorruptText(text: string): {
+  readonly corrupt: boolean;
+  readonly reason: string | null;
+} {
+  if (text.length === 0) {
+    return { corrupt: false, reason: null };
+  }
+
+  // Detect raw gzip magic characters decoded as text
+  if (text.startsWith('\u001f\uFFFD') || text.startsWith('\u001f\x8b')) {
+    return {
+      corrupt: true,
+      reason: 'Response body contains raw compressed gzip binary data instead of decoded HTML.',
+    };
+  }
+
+  const sample = text.slice(0, 8192);
+  let nulCount = 0;
+  let controlCount = 0;
+  let replacementCount = 0;
+
+  for (let i = 0; i < sample.length; i += 1) {
+    const code = sample.charCodeAt(i);
+    if (code === 0) {
+      nulCount += 1;
+    } else if (code === 0xfffd) {
+      replacementCount += 1;
+    } else if (code < 32 && code !== 9 && code !== 10 && code !== 13) {
+      controlCount += 1;
+    }
+  }
+
+  if (nulCount > 0) {
+    return {
+      corrupt: true,
+      reason: 'Response body contains binary NUL bytes rather than valid text/HTML.',
+    };
+  }
+
+  const controlRatio = controlCount / sample.length;
+  if (controlCount >= 8 && controlRatio > 0.01) {
+    return {
+      corrupt: true,
+      reason: 'Response body contains excessive non-printable binary control characters.',
+    };
+  }
+
+  const replacementRatio = replacementCount / sample.length;
+  if (replacementCount >= 16 && replacementRatio > 0.02) {
+    return {
+      corrupt: true,
+      reason:
+        'Response body contains excessive Unicode replacement characters indicating failed decompression or character decoding.',
+    };
+  }
+
+  return { corrupt: false, reason: null };
+}
+
+function hasRecognizableHtmlMarkup(html: string): boolean {
+  return /<(?:!doctype\s+html|html|head|body|title|meta|main|section|article|div|p|h[1-6]|a|form|img)\b/i.test(
+    html,
+  );
+}
+
+function stripNonContentMarkup(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|template|svg|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+}
+
 function extractMetaAttribute(html: string, namePattern: RegExp): string | null {
   const metaTagRegex = /<meta\b[^>]*>/gi;
   let match: RegExpExecArray | null;
@@ -152,7 +427,9 @@ function extractMetaAttribute(html: string, namePattern: RegExp): string | null 
   return null;
 }
 
-function extractHeadings(html: string, tagName: 'h1' | 'h2' | 'h3', maxCount: number): string[] {
+type HeadingTag = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+
+function extractHeadings(html: string, tagName: HeadingTag, maxCount: number): string[] {
   const regex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
   const results: string[] = [];
   let match: RegExpExecArray | null;
@@ -168,7 +445,7 @@ function extractHeadings(html: string, tagName: 'h1' | 'h2' | 'h3', maxCount: nu
   return results;
 }
 
-function countAllHeadings(html: string, tagName: 'h1' | 'h2' | 'h3'): number {
+function countAllHeadings(html: string, tagName: HeadingTag): number {
   const regex = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, 'gi');
   const matches = html.match(regex);
   return matches ? matches.length : 0;
@@ -265,7 +542,7 @@ function detectContactForm(html: string): boolean {
 
 function isReadableContentType(contentType: string | null, body: string): boolean {
   if (!contentType) {
-    return /<(?:!doctype\s+html|html|head|body|title)\b/i.test(body);
+    return hasRecognizableHtmlMarkup(body);
   }
   const normalized = contentType.toLowerCase();
   return (
@@ -275,9 +552,149 @@ function isReadableContentType(contentType: string | null, body: string): boolea
   );
 }
 
+function detectBotChallengePage(params: {
+  readonly title: string | null;
+  readonly html: string;
+  readonly visibleText: string;
+  readonly wordCount: number;
+}): string | null {
+  // Only treat short interstitial responses as bot challenges so long real articles
+  // mentioning "Cloudflare" or "CAPTCHA" are never falsely rejected.
+  if (params.wordCount > 220) {
+    return null;
+  }
+
+  const lowerTitle = (params.title ?? '').toLowerCase();
+  const lowerText = params.visibleText.toLowerCase();
+  const lowerHtml = params.html.slice(0, 32_768).toLowerCase();
+
+  if (
+    lowerTitle.includes('just a moment') ||
+    lowerTitle.includes('attention required! | cloudflare') ||
+    lowerHtml.includes('/cdn-cgi/challenge-platform') ||
+    lowerHtml.includes('cf-browser-verification') ||
+    lowerText.includes('checking your browser before accessing') ||
+    lowerText.includes('enable javascript and cookies to continue')
+  ) {
+    return 'Target website returned a Cloudflare or browser-verification challenge interstitial rather than the live page.';
+  }
+
+  if (
+    lowerTitle.includes('access denied') ||
+    lowerTitle.includes('pardon our interruption') ||
+    lowerText.includes('pardon our interruption') ||
+    lowerText.includes('verify you are human') ||
+    lowerText.includes('are you a robot') ||
+    lowerText.includes('please complete the security check') ||
+    lowerHtml.includes('px-captcha') ||
+    lowerHtml.includes('geo.captcha-delivery.com')
+  ) {
+    return 'Target website returned an anti-bot or CAPTCHA challenge page rather than the live page.';
+  }
+
+  return null;
+}
+
+function detectJsRenderedShell(params: {
+  readonly html: string;
+  readonly scriptCount: number;
+  readonly wordCount: number;
+  readonly textExcerptLength: number;
+}): boolean {
+  if (params.wordCount >= MIN_SUFFICIENT_WORDS && params.textExcerptLength >= MIN_SUFFICIENT_TEXT_CHARS) {
+    return false;
+  }
+
+  const hasSpaMountContainer =
+    /\b(?:id\s*=\s*["'](?:root|app|__next|__nuxt|__pws_root__)["']|data-reactroot|data-reactcontainer|__NEXT_DATA__|__NUXT__|ng-version)\b/i.test(
+      params.html,
+    );
+
+  return hasSpaMountContainer || params.scriptCount >= 3;
+}
+
+function buildEmptySnapshot(params: {
+  readonly finalUrl: string;
+  readonly httpStatus: number | null;
+  readonly contentType: string | null;
+  readonly bytesRead: number;
+  readonly charset: string | null;
+  readonly contentEncoding: string | null;
+  readonly decompressedBytes: number;
+  readonly truncated: boolean;
+  readonly decodedOk: boolean;
+  readonly htmlDetected: boolean;
+  readonly botBlocked: boolean;
+  readonly extractionQuality: ExtractionQualityStatus;
+  readonly insufficientReason: string;
+  readonly fetchError: string | null;
+  readonly warnings?: ReadonlyArray<string>;
+}): WebsiteContentSnapshot {
+  const warnings = params.warnings ?? [params.insufficientReason];
+  return {
+    finalUrl: params.finalUrl,
+    httpStatus: params.httpStatus,
+    contentType: params.contentType,
+    bytesRead: params.bytesRead,
+    title: null,
+    metaDescription: null,
+    lang: null,
+    h1Count: 0,
+    h2Count: 0,
+    h3Count: 0,
+    h4Count: 0,
+    h5Count: 0,
+    h6Count: 0,
+    h1Headings: [],
+    h2Headings: [],
+    h3Headings: [],
+    h4Headings: [],
+    h5Headings: [],
+    h6Headings: [],
+    sampleLinks: [],
+    textExcerpt: '',
+    wordCount: 0,
+    linkCount: 0,
+    internalLinkCount: 0,
+    externalLinkCount: 0,
+    imageCount: 0,
+    imagesMissingAlt: 0,
+    formCount: 0,
+    hasContactForm: false,
+    hasMailtoLink: false,
+    hasTelLink: false,
+    hasViewportMeta: false,
+    hasCanonicalLink: false,
+    hasStructuredData: false,
+    sufficientContent: false,
+    insufficientReason: params.insufficientReason,
+    fetchError: params.fetchError,
+    charset: params.charset,
+    contentEncoding: params.contentEncoding,
+    decompressedBytes: params.decompressedBytes,
+    truncated: params.truncated,
+    decodedOk: params.decodedOk,
+    htmlDetected: params.htmlDetected,
+    botBlocked: params.botBlocked,
+    jsRenderedShell: false,
+    domInspectable: false,
+    extractionQuality: params.extractionQuality,
+    extractionWarnings: warnings,
+    uninspectableElements: [
+      'page metadata and title',
+      'H1-H6 headings',
+      'internal and external links',
+      'images and alt attributes',
+      'forms and contact pathways',
+      'visible body copy',
+    ],
+  };
+}
+
 /**
  * Pure deterministic HTML signal extractor for real fetched website markup.
- * Never executes scripts or fabricates scores.
+ * Validates decoding, HTML structure, bot-protection challenges, and SPA shells
+ * before surfacing signals to Gemini. Never executes scripts or fabricates scores.
  */
 export function extractWebsiteContentSignals(params: {
   readonly finalUrl: string;
@@ -286,147 +703,193 @@ export function extractWebsiteContentSignals(params: {
   readonly bytesRead: number;
   readonly html: string;
   readonly fetchError?: string | null;
+  readonly charset?: string | null;
+  readonly contentEncoding?: string | null;
+  readonly decompressedBytes?: number;
+  readonly truncated?: boolean;
+  readonly decodedOk?: boolean;
+  readonly decodeError?: string | null;
 }): WebsiteContentSnapshot {
   const fetchError = params.fetchError ?? null;
   const html = params.html;
+  const charset = params.charset ?? extractCharsetFromContentType(params.contentType);
+  const contentEncoding = params.contentEncoding ?? null;
+  const decompressedBytes = params.decompressedBytes ?? Buffer.byteLength(html, 'utf8');
+  const truncated = params.truncated ?? false;
 
   if (fetchError || params.httpStatus === null) {
-    return {
+    return buildEmptySnapshot({
       finalUrl: params.finalUrl,
       httpStatus: params.httpStatus,
       contentType: params.contentType,
       bytesRead: params.bytesRead,
-      title: null,
-      metaDescription: null,
-      lang: null,
-      h1Count: 0,
-      h2Count: 0,
-      h3Count: 0,
-      h1Headings: [],
-      h2Headings: [],
-      h3Headings: [],
-      sampleLinks: [],
-      textExcerpt: '',
-      wordCount: 0,
-      linkCount: 0,
-      internalLinkCount: 0,
-      externalLinkCount: 0,
-      imageCount: 0,
-      imagesMissingAlt: 0,
-      formCount: 0,
-      hasContactForm: false,
-      hasMailtoLink: false,
-      hasTelLink: false,
-      hasViewportMeta: false,
-      hasCanonicalLink: false,
-      hasStructuredData: false,
-      sufficientContent: false,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: false,
+      htmlDetected: false,
+      botBlocked: false,
+      extractionQuality: 'UNREACHABLE',
       insufficientReason: fetchError ?? 'Unable to retrieve website HTML content',
       fetchError,
-    };
+    });
+  }
+
+  if (params.decodedOk === false || params.decodeError) {
+    return buildEmptySnapshot({
+      finalUrl: params.finalUrl,
+      httpStatus: params.httpStatus,
+      contentType: params.contentType,
+      bytesRead: params.bytesRead,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: false,
+      htmlDetected: false,
+      botBlocked: false,
+      extractionQuality: 'DECODE_FAILED',
+      insufficientReason:
+        params.decodeError ??
+        'Failed to decompress or decode HTTP response body into readable HTML.',
+      fetchError: null,
+    });
   }
 
   if (params.httpStatus < 200 || params.httpStatus >= 400) {
-    return {
+    return buildEmptySnapshot({
       finalUrl: params.finalUrl,
       httpStatus: params.httpStatus,
       contentType: params.contentType,
       bytesRead: params.bytesRead,
-      title: null,
-      metaDescription: null,
-      lang: null,
-      h1Count: 0,
-      h2Count: 0,
-      h3Count: 0,
-      h1Headings: [],
-      h2Headings: [],
-      h3Headings: [],
-      sampleLinks: [],
-      textExcerpt: '',
-      wordCount: 0,
-      linkCount: 0,
-      internalLinkCount: 0,
-      externalLinkCount: 0,
-      imageCount: 0,
-      imagesMissingAlt: 0,
-      formCount: 0,
-      hasContactForm: false,
-      hasMailtoLink: false,
-      hasTelLink: false,
-      hasViewportMeta: false,
-      hasCanonicalLink: false,
-      hasStructuredData: false,
-      sufficientContent: false,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: true,
+      htmlDetected: false,
+      botBlocked: params.httpStatus === 403 || params.httpStatus === 429,
+      extractionQuality:
+        params.httpStatus === 403 || params.httpStatus === 429 ? 'BOT_BLOCKED' : 'UNREACHABLE',
       insufficientReason: `Target website returned HTTP ${params.httpStatus}; insufficient live content for AI analysis`,
       fetchError: null,
-    };
+    });
   }
 
   if (!isReadableContentType(params.contentType, html)) {
-    return {
+    return buildEmptySnapshot({
       finalUrl: params.finalUrl,
       httpStatus: params.httpStatus,
       contentType: params.contentType,
       bytesRead: params.bytesRead,
-      title: null,
-      metaDescription: null,
-      lang: null,
-      h1Count: 0,
-      h2Count: 0,
-      h3Count: 0,
-      h1Headings: [],
-      h2Headings: [],
-      h3Headings: [],
-      sampleLinks: [],
-      textExcerpt: '',
-      wordCount: 0,
-      linkCount: 0,
-      internalLinkCount: 0,
-      externalLinkCount: 0,
-      imageCount: 0,
-      imagesMissingAlt: 0,
-      formCount: 0,
-      hasContactForm: false,
-      hasMailtoLink: false,
-      hasTelLink: false,
-      hasViewportMeta: false,
-      hasCanonicalLink: false,
-      hasStructuredData: false,
-      sufficientContent: false,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: true,
+      htmlDetected: false,
+      botBlocked: false,
+      extractionQuality: 'NON_HTML',
       insufficientReason: `Unsupported content type (${params.contentType ?? 'unknown'}) for AI content analysis`,
       fetchError: null,
-    };
+    });
   }
 
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  // Detect raw compressed/binary payloads that bypassed content-encoding or failed decoding
+  const binaryCheck = looksLikeBinaryOrCorruptText(html);
+  if (binaryCheck.corrupt) {
+    return buildEmptySnapshot({
+      finalUrl: params.finalUrl,
+      httpStatus: params.httpStatus,
+      contentType: params.contentType,
+      bytesRead: params.bytesRead,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: false,
+      htmlDetected: false,
+      botBlocked: false,
+      extractionQuality: 'DECODE_FAILED',
+      insufficientReason:
+        binaryCheck.reason ??
+        'Response body could not be decoded as valid HTML text.',
+      fetchError: null,
+    });
+  }
+
+  const isPlainTextContentType = (params.contentType ?? '').toLowerCase().includes('text/plain');
+  const htmlDetected = hasRecognizableHtmlMarkup(html);
+  if (!htmlDetected && !isPlainTextContentType) {
+    return buildEmptySnapshot({
+      finalUrl: params.finalUrl,
+      httpStatus: params.httpStatus,
+      contentType: params.contentType,
+      bytesRead: params.bytesRead,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: true,
+      htmlDetected: false,
+      botBlocked: false,
+      extractionQuality: 'NON_HTML',
+      insufficientReason:
+        'Response did not contain recognizable HTML markup suitable for DOM inspection.',
+      fetchError: null,
+    });
+  }
+
+  const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, ' ');
+  const scriptCount = (htmlWithoutComments.match(/<script\b/gi) ?? []).length;
+
+  // Head / document-level metadata extraction (before stripping scripts so JSON-LD is preserved)
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(htmlWithoutComments);
   const titleRaw = titleMatch?.[1] ? stripTags(titleMatch[1]) : '';
   const title = titleRaw.length > 0 ? titleRaw.slice(0, 300) : null;
 
-  const metaDescription = extractMetaAttribute(html, /^description$/i);
-  const hasViewportMeta = extractMetaAttribute(html, /^viewport$/i) !== null;
-  const hasCanonicalLink = /<link\b[^>]*\brel\s*=\s*(?:"[^"]*\bcanonical\b[^"]*"|'[^']*\bcanonical\b[^']*'|canonical\b)/i.test(
-    html,
-  );
-  const hasStructuredData = /<script\b[^>]*\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')/i.test(
-    html,
-  );
+  const metaDescription = extractMetaAttribute(htmlWithoutComments, /^description$/i);
+  const hasViewportMeta = extractMetaAttribute(htmlWithoutComments, /^viewport$/i) !== null;
+  const hasCanonicalLink =
+    /<link\b[^>]*\brel\s*=\s*(?:"[^"]*\bcanonical\b[^"]*"|'[^']*\bcanonical\b[^']*'|canonical\b)/i.test(
+      htmlWithoutComments,
+    );
+  const hasStructuredData =
+    /<script\b[^>]*\btype\s*=\s*(?:"application\/ld\+json"|'application\/ld\+json')/i.test(
+      htmlWithoutComments,
+    );
 
-  const langMatch = /<html\b[^>]*\blang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(html);
+  const langMatch = /<html\b[^>]*\blang\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(
+    htmlWithoutComments,
+  );
   const langRaw = (langMatch?.[1] ?? langMatch?.[2] ?? langMatch?.[3] ?? '').trim();
   const lang = langRaw.length > 0 ? langRaw.slice(0, 32) : null;
 
-  const h1Count = countAllHeadings(html, 'h1');
-  const h2Count = countAllHeadings(html, 'h2');
-  const h3Count = countAllHeadings(html, 'h3');
-  const h1Headings = extractHeadings(html, 'h1', 6);
-  const h2Headings = extractHeadings(html, 'h2', 10);
-  const h3Headings = extractHeadings(html, 'h3', 10);
+  // Isolate body markup and strip non-content blocks (<script>, <style>, <noscript>, <template>, <svg>, <iframe>)
+  // BEFORE counting headings, links, images, forms, and visible words so JS/JSON bundles never pollute DOM counts.
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)(?:<\/body>|$)/i.exec(htmlWithoutComments);
+  const bodySource = bodyMatch?.[1] ?? htmlWithoutComments;
+  const cleanBodyMarkup = stripNonContentMarkup(bodySource);
 
-  const linkMetrics = analyzeLinks(html, params.finalUrl);
-  const formCount = (html.match(/<form\b/gi) ?? []).length;
-  const hasContactForm = detectContactForm(html);
+  const h1Count = countAllHeadings(cleanBodyMarkup, 'h1');
+  const h2Count = countAllHeadings(cleanBodyMarkup, 'h2');
+  const h3Count = countAllHeadings(cleanBodyMarkup, 'h3');
+  const h4Count = countAllHeadings(cleanBodyMarkup, 'h4');
+  const h5Count = countAllHeadings(cleanBodyMarkup, 'h5');
+  const h6Count = countAllHeadings(cleanBodyMarkup, 'h6');
+  const h1Headings = extractHeadings(cleanBodyMarkup, 'h1', 6);
+  const h2Headings = extractHeadings(cleanBodyMarkup, 'h2', 10);
+  const h3Headings = extractHeadings(cleanBodyMarkup, 'h3', 10);
+  const h4Headings = extractHeadings(cleanBodyMarkup, 'h4', 8);
+  const h5Headings = extractHeadings(cleanBodyMarkup, 'h5', 6);
+  const h6Headings = extractHeadings(cleanBodyMarkup, 'h6', 6);
 
-  const imgTags = html.match(/<img\b[^>]*>/gi) ?? [];
+  const linkMetrics = analyzeLinks(cleanBodyMarkup, params.finalUrl);
+  const formCount = (cleanBodyMarkup.match(/<form\b/gi) ?? []).length;
+  const hasContactForm = detectContactForm(cleanBodyMarkup);
+
+  const imgTags = cleanBodyMarkup.match(/<img\b[^>]*>/gi) ?? [];
   const imageCount = imgTags.length;
   let imagesMissingAlt = 0;
   for (const imgTag of imgTags) {
@@ -437,23 +900,90 @@ export function extractWebsiteContentSignals(params: {
     }
   }
 
-  // Strip non-visible blocks before computing visible body text
-  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
-  const visibleSource = bodyMatch?.[1] ?? html;
-  const stripped = visibleSource
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|template|svg|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-  const visibleText = stripTags(stripped);
+  const visibleText = stripTags(cleanBodyMarkup);
   const words = visibleText.length > 0 ? visibleText.split(/\s+/).filter(Boolean) : [];
   const wordCount = words.length;
   const textExcerpt = visibleText.slice(0, MAX_TEXT_EXCERPT_CHARS);
 
-  const sufficientContent =
+  // Bot-protection / challenge interstitial check
+  const botChallengeReason = detectBotChallengePage({
+    title,
+    html: htmlWithoutComments,
+    visibleText,
+    wordCount,
+  });
+  if (botChallengeReason) {
+    return buildEmptySnapshot({
+      finalUrl: params.finalUrl,
+      httpStatus: params.httpStatus,
+      contentType: params.contentType,
+      bytesRead: params.bytesRead,
+      charset,
+      contentEncoding,
+      decompressedBytes,
+      truncated,
+      decodedOk: true,
+      htmlDetected,
+      botBlocked: true,
+      extractionQuality: 'BOT_BLOCKED',
+      insufficientReason: botChallengeReason,
+      fetchError: null,
+    });
+  }
+
+  const jsRenderedShell = detectJsRenderedShell({
+    html: htmlWithoutComments,
+    scriptCount,
+    wordCount,
+    textExcerptLength: textExcerpt.length,
+  });
+
+  const warnings: string[] = [];
+  const uninspectableElements: string[] = [];
+
+  if (truncated) {
+    warnings.push(
+      'HTML response exceeded the safe download/decompression limit and was truncated; elements appearing later in the document could not be fully inspected.',
+    );
+    uninspectableElements.push('tail sections of truncated HTML body');
+  }
+
+  const hasVerifiedHeadMetadata =
+    Boolean(title) &&
+    Boolean(metaDescription || hasViewportMeta || hasCanonicalLink || hasStructuredData);
+
+  if (jsRenderedShell) {
+    warnings.push(
+      'Target page appears to be a client-side JavaScript application (SPA shell). Static HTML head metadata was extracted, but rendered body elements (headings, links, images, forms, and visible copy) require JavaScript execution and could not be inspected.',
+    );
+    uninspectableElements.push(
+      'H1-H6 headings',
+      'internal and external links',
+      'images and alt attributes',
+      'forms and contact pathways',
+      'rendered visible body copy',
+    );
+  }
+
+  const hasSufficientBodyText =
     textExcerpt.length >= MIN_SUFFICIENT_TEXT_CHARS && wordCount >= MIN_SUFFICIENT_WORDS;
+
+  const sufficientContent =
+    hasSufficientBodyText || (jsRenderedShell && hasVerifiedHeadMetadata);
+
+  const extractionQuality: ExtractionQualityStatus = jsRenderedShell
+    ? 'JS_RENDERED_SHELL'
+    : truncated
+      ? 'PARTIAL_HTML'
+      : 'COMPLETE_HTML';
+
+  const domInspectable = !jsRenderedShell;
 
   const insufficientReason = sufficientContent
     ? null
-    : `Extracted visible text (${textExcerpt.length} chars, ${wordCount} words) is below the minimum threshold (${MIN_SUFFICIENT_TEXT_CHARS} chars, ${MIN_SUFFICIENT_WORDS} words) required for grounded AI content analysis`;
+    : jsRenderedShell
+      ? 'Target page appears to be a client-side JavaScript application shell with no static visible body copy or verifiable head metadata; elements could not be inspected without executing JavaScript.'
+      : `Extracted visible text (${textExcerpt.length} chars, ${wordCount} words) is below the minimum threshold (${MIN_SUFFICIENT_TEXT_CHARS} chars, ${MIN_SUFFICIENT_WORDS} words) required for grounded AI content analysis`;
 
   return {
     finalUrl: params.finalUrl,
@@ -466,9 +996,15 @@ export function extractWebsiteContentSignals(params: {
     h1Count,
     h2Count,
     h3Count,
+    h4Count,
+    h5Count,
+    h6Count,
     h1Headings,
     h2Headings,
     h3Headings,
+    h4Headings,
+    h5Headings,
+    h6Headings,
     sampleLinks: linkMetrics.sampleLinks,
     textExcerpt,
     wordCount,
@@ -487,6 +1023,18 @@ export function extractWebsiteContentSignals(params: {
     sufficientContent,
     insufficientReason,
     fetchError: null,
+    charset,
+    contentEncoding,
+    decompressedBytes,
+    truncated,
+    decodedOk: true,
+    htmlDetected,
+    botBlocked: false,
+    jsRenderedShell,
+    domInspectable,
+    extractionQuality,
+    extractionWarnings: warnings,
+    uninspectableElements,
   };
 }
 
@@ -504,6 +1052,9 @@ export function toWebsiteContentSummary(
     h1Count: snapshot.h1Count,
     h2Count: snapshot.h2Count,
     h3Count: snapshot.h3Count,
+    ...(snapshot.h4Count !== undefined ? { h4Count: snapshot.h4Count } : {}),
+    ...(snapshot.h5Count !== undefined ? { h5Count: snapshot.h5Count } : {}),
+    ...(snapshot.h6Count !== undefined ? { h6Count: snapshot.h6Count } : {}),
     wordCount: snapshot.wordCount,
     linkCount: snapshot.linkCount,
     internalLinkCount: snapshot.internalLinkCount,
@@ -520,37 +1071,61 @@ export function toWebsiteContentSummary(
     sufficientContent: snapshot.sufficientContent,
     insufficientReason: snapshot.insufficientReason,
     fetchError: snapshot.fetchError,
+    ...(snapshot.charset !== undefined ? { charset: snapshot.charset } : {}),
+    ...(snapshot.contentEncoding !== undefined
+      ? { contentEncoding: snapshot.contentEncoding }
+      : {}),
+    ...(snapshot.decompressedBytes !== undefined
+      ? { decompressedBytes: snapshot.decompressedBytes }
+      : {}),
+    ...(snapshot.truncated !== undefined ? { truncated: snapshot.truncated } : {}),
+    ...(snapshot.decodedOk !== undefined ? { decodedOk: snapshot.decodedOk } : {}),
+    ...(snapshot.htmlDetected !== undefined ? { htmlDetected: snapshot.htmlDetected } : {}),
+    ...(snapshot.botBlocked !== undefined ? { botBlocked: snapshot.botBlocked } : {}),
+    ...(snapshot.jsRenderedShell !== undefined
+      ? { jsRenderedShell: snapshot.jsRenderedShell }
+      : {}),
+    ...(snapshot.domInspectable !== undefined
+      ? { domInspectable: snapshot.domInspectable }
+      : {}),
+    ...(snapshot.extractionQuality !== undefined
+      ? { extractionQuality: snapshot.extractionQuality }
+      : {}),
+    ...(snapshot.extractionWarnings !== undefined
+      ? { extractionWarnings: [...snapshot.extractionWarnings] }
+      : {}),
+    ...(snapshot.uninspectableElements !== undefined
+      ? { uninspectableElements: [...snapshot.uninspectableElements] }
+      : {}),
   };
 }
 
-function decodeResponseBuffer(rawBuffer: Buffer, encodingHeader: string | undefined): string {
-  const encoding = (encodingHeader ?? '').trim().toLowerCase();
-  try {
-    if (encoding === 'gzip') {
-      return zlib.gunzipSync(rawBuffer, { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString('utf8');
-    }
-    if (encoding === 'deflate') {
-      return zlib.inflateSync(rawBuffer, { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString('utf8');
-    }
-    if (encoding === 'br') {
-      return zlib
-        .brotliDecompressSync(rawBuffer, { maxOutputLength: MAX_DECOMPRESSED_BYTES })
-        .toString('utf8');
-    }
-  } catch {
-    // Fall back to raw UTF-8 decoding if decompression fails on truncated/malformed stream
+function createDecompressorForEncoding(encoding: string): Transform | null | 'UNSUPPORTED' {
+  if (encoding === '' || encoding === 'identity') {
+    return null;
   }
-  return rawBuffer.toString('utf8');
+  if (encoding === 'gzip' || encoding === 'x-gzip') {
+    return zlib.createGunzip();
+  }
+  if (encoding === 'deflate') {
+    return zlib.createInflate();
+  }
+  if (encoding === 'br') {
+    return zlib.createBrotliDecompress();
+  }
+  return 'UNSUPPORTED';
 }
 
 /**
- * Executes a single IP-pinned HTTP/HTTPS GET request reading at most `maxBytes`
- * of response body so untrusted servers cannot exhaust memory.
+ * Executes a single IP-pinned HTTP/HTTPS GET request using streaming decompression
+ * (gzip, deflate, br) with strict wire and decompressed byte caps so untrusted
+ * servers cannot exhaust memory and compressed streams are NEVER silently parsed as UTF-8.
  */
 export function defaultSingleContentHop(
   target: ValidatedResolvedHost,
   timeoutMs: number = DEFAULT_CONTENT_TIMEOUT_MS,
   maxBytes: number = MAX_HTML_BYTES,
+  maxDecompressedBytes: number = MAX_DECOMPRESSED_BYTES,
 ): Promise<SingleContentHopResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -572,7 +1147,7 @@ export function defaultSingleContentHop(
       Host: target.hostname,
       'User-Agent': 'LeadPulse-AuditBot/1.0',
       Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-      'Accept-Encoding': 'gzip, deflate, identity',
+      'Accept-Encoding': 'gzip, deflate, br, identity',
     };
 
     const onResponse = (res: http.IncomingMessage): void => {
@@ -580,15 +1155,18 @@ export function defaultSingleContentHop(
       const rawLocation = res.headers.location;
       const locationHeader =
         typeof rawLocation === 'string' && rawLocation.length > 0 ? rawLocation : null;
-      const rawContentType = res.headers['content-type'];
+      const rawContentType =
+        typeof res.headers['content-type'] === 'string' ? res.headers['content-type'] : null;
       const contentType =
-        typeof rawContentType === 'string' && rawContentType.length > 0
+        rawContentType && rawContentType.length > 0
           ? rawContentType.split(';')[0]?.trim() ?? rawContentType
           : null;
-      const contentEncoding =
+      const headerCharset = extractCharsetFromContentType(rawContentType);
+      const rawContentEncoding =
         typeof res.headers['content-encoding'] === 'string'
-          ? res.headers['content-encoding']
-          : undefined;
+          ? res.headers['content-encoding'].trim().toLowerCase()
+          : '';
+      const primaryEncoding = rawContentEncoding.split(',')[0]?.trim() ?? '';
 
       // Do not buffer redirect bodies or non-readable binary payloads
       if (REDIRECT_STATUS_CODES.has(statusCode) && locationHeader) {
@@ -600,6 +1178,12 @@ export function defaultSingleContentHop(
           contentType,
           body: '',
           bytesRead: 0,
+          charset: headerCharset,
+          contentEncoding: primaryEncoding || null,
+          decompressedBytes: 0,
+          truncated: false,
+          decodedOk: true,
+          decodeError: null,
         });
         return;
       }
@@ -617,53 +1201,223 @@ export function defaultSingleContentHop(
           contentType,
           body: '',
           bytesRead: 0,
+          charset: headerCharset,
+          contentEncoding: primaryEncoding || null,
+          decompressedBytes: 0,
+          truncated: false,
+          decodedOk: true,
+          decodeError: null,
         });
         return;
       }
 
-      const chunks: Buffer[] = [];
-      let bytesRead = 0;
-
-      const completeBody = (): void => {
-        const buffer = Buffer.concat(chunks, bytesRead);
-        const body = decodeResponseBuffer(buffer, contentEncoding);
+      const decompressor = createDecompressorForEncoding(primaryEncoding);
+      if (decompressor === 'UNSUPPORTED') {
+        res.resume();
+        res.destroy();
         finishOk({
           statusCode,
           locationHeader: null,
           contentType,
-          body,
-          bytesRead,
+          body: '',
+          bytesRead: 0,
+          charset: headerCharset,
+          contentEncoding: primaryEncoding,
+          decompressedBytes: 0,
+          truncated: false,
+          decodedOk: false,
+          decodeError: `Unsupported HTTP Content-Encoding "${primaryEncoding}" cannot be decoded safely`,
+        });
+        return;
+      }
+
+      const decodedChunks: Buffer[] = [];
+      let wireBytesRead = 0;
+      let decompressedBytesRead = 0;
+      let truncated = false;
+      let stoppedEarly = false;
+
+      const finalizeSuccess = (): void => {
+        const buffer = Buffer.concat(decodedChunks, decompressedBytesRead);
+        // Handle misconfigured servers omitting Content-Encoding: gzip on uncompressed path
+        if (!decompressor && isGzipMagicBuffer(buffer)) {
+          const fallback = decodeResponseBuffer(
+            buffer,
+            'gzip',
+            headerCharset,
+            maxDecompressedBytes,
+          );
+          finishOk({
+            statusCode,
+            locationHeader: null,
+            contentType,
+            body: fallback.text,
+            bytesRead: wireBytesRead,
+            charset: fallback.charset,
+            contentEncoding: 'gzip',
+            decompressedBytes: fallback.decompressedBytes,
+            truncated,
+            decodedOk: fallback.decodedOk,
+            decodeError: fallback.decodeError,
+          });
+          return;
+        }
+
+        const decoded = decodeHtmlBuffer(buffer, headerCharset);
+        finishOk({
+          statusCode,
+          locationHeader: null,
+          contentType,
+          body: decoded.text,
+          bytesRead: wireBytesRead,
+          charset: decoded.charset,
+          contentEncoding: primaryEncoding || null,
+          decompressedBytes: decompressedBytesRead,
+          truncated,
+          decodedOk: true,
+          decodeError: null,
         });
       };
 
-      res.on('data', (chunk: Buffer | string) => {
+      const finalizeDecodeError = (message: string): void => {
+        finishOk({
+          statusCode,
+          locationHeader: null,
+          contentType,
+          body: '',
+          bytesRead: wireBytesRead,
+          charset: headerCharset,
+          contentEncoding: primaryEncoding || null,
+          decompressedBytes: 0,
+          truncated,
+          decodedOk: false,
+          decodeError: message,
+        });
+      };
+
+      const appendOutputChunk = (chunk: Buffer | string): void => {
+        if (stoppedEarly) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const remaining = maxBytes - bytesRead;
+        const remaining = maxDecompressedBytes - decompressedBytesRead;
         if (remaining <= 0) {
+          truncated = true;
+          stoppedEarly = true;
+          if (decompressor) {
+            decompressor.destroy();
+          }
           res.destroy();
-          completeBody();
+          finalizeSuccess();
           return;
         }
         if (buf.length > remaining) {
-          chunks.push(buf.subarray(0, remaining));
-          bytesRead += remaining;
+          decodedChunks.push(buf.subarray(0, remaining));
+          decompressedBytesRead += remaining;
+          truncated = true;
+          stoppedEarly = true;
+          if (decompressor) {
+            decompressor.destroy();
+          }
           res.destroy();
-          completeBody();
+          finalizeSuccess();
           return;
         }
-        chunks.push(buf);
-        bytesRead += buf.length;
-      });
+        decodedChunks.push(buf);
+        decompressedBytesRead += buf.length;
+      };
 
-      res.once('end', completeBody);
-      res.once('close', completeBody);
-      res.once('error', (err: Error) => {
-        if (bytesRead > 0) {
-          completeBody();
-          return;
-        }
-        finishErr(err);
-      });
+      if (decompressor) {
+        decompressor.on('data', appendOutputChunk);
+        decompressor.once('end', finalizeSuccess);
+        decompressor.once('error', (err: Error) => {
+          // If we intentionally stopped after hitting the wire/output ceiling AND already
+          // collected valid decompressed HTML prefix, return that valid truncated HTML.
+          if (truncated && decompressedBytesRead > 0) {
+            finalizeSuccess();
+            return;
+          }
+          res.destroy();
+          finalizeDecodeError(
+            `Failed to decompress "${primaryEncoding}" HTTP response: ${err.message}`,
+          );
+        });
+
+        res.on('data', (chunk: Buffer | string) => {
+          if (stoppedEarly) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remainingWire = maxBytes - wireBytesRead;
+          if (remainingWire <= 0) {
+            truncated = true;
+            stoppedEarly = true;
+            res.destroy();
+            decompressor.end();
+            return;
+          }
+          if (buf.length > remainingWire) {
+            const slice = buf.subarray(0, remainingWire);
+            wireBytesRead += remainingWire;
+            truncated = true;
+            stoppedEarly = true;
+            decompressor.write(slice);
+            res.destroy();
+            decompressor.end();
+            return;
+          }
+          wireBytesRead += buf.length;
+          decompressor.write(buf);
+        });
+
+        res.once('end', () => {
+          if (!stoppedEarly) {
+            decompressor.end();
+          }
+        });
+        res.once('error', (err: Error) => {
+          if (decompressedBytesRead > 0 && truncated) {
+            finalizeSuccess();
+            return;
+          }
+          decompressor.destroy();
+          finishErr(err);
+        });
+      } else {
+        res.on('data', (chunk: Buffer | string) => {
+          if (stoppedEarly) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remainingWire = maxBytes - wireBytesRead;
+          if (remainingWire <= 0) {
+            truncated = true;
+            stoppedEarly = true;
+            res.destroy();
+            finalizeSuccess();
+            return;
+          }
+          if (buf.length > remainingWire) {
+            wireBytesRead += remainingWire;
+            truncated = true;
+            appendOutputChunk(buf.subarray(0, remainingWire));
+            stoppedEarly = true;
+            res.destroy();
+            finalizeSuccess();
+            return;
+          }
+          wireBytesRead += buf.length;
+          appendOutputChunk(buf);
+        });
+
+        res.once('end', finalizeSuccess);
+        res.once('close', () => {
+          if (!settled) {
+            finalizeSuccess();
+          }
+        });
+        res.once('error', (err: Error) => {
+          if (decompressedBytesRead > 0) {
+            finalizeSuccess();
+            return;
+          }
+          finishErr(err);
+        });
+      }
     };
 
     const req =
@@ -737,6 +1491,7 @@ export async function fetchWebsiteSnapshot(
   const timeoutMs = options.timeoutMs ?? DEFAULT_CONTENT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? MAX_CONTENT_REDIRECTS;
   const maxBytes = options.maxBytes ?? MAX_HTML_BYTES;
+  const maxDecompressedBytes = options.maxDecompressedBytes ?? MAX_DECOMPRESSED_BYTES;
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
   const singleHop = options.singleContentHopImpl ?? defaultSingleContentHop;
 
@@ -747,7 +1502,7 @@ export async function fetchWebsiteSnapshot(
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     let response: SingleContentHopResult;
     try {
-      response = await singleHop(currentTarget, timeoutMs, maxBytes);
+      response = await singleHop(currentTarget, timeoutMs, maxBytes, maxDecompressedBytes);
     } catch (err: unknown) {
       return extractWebsiteContentSignals({
         finalUrl: currentTarget.normalizedUrl,
@@ -795,6 +1550,12 @@ export async function fetchWebsiteSnapshot(
       contentType: response.contentType,
       bytesRead: response.bytesRead,
       html: response.body,
+      charset: response.charset,
+      contentEncoding: response.contentEncoding,
+      decompressedBytes: response.decompressedBytes,
+      truncated: response.truncated,
+      decodedOk: response.decodedOk,
+      decodeError: response.decodeError,
     });
   }
 
@@ -804,6 +1565,6 @@ export async function fetchWebsiteSnapshot(
     contentType: null,
     bytesRead: 0,
     html: '',
-    fetchError: 'Redirect loop terminated',
+    fetchError: 'Website content fetch ended unexpectedly',
   });
 }

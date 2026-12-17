@@ -453,4 +453,125 @@ describe('analyzeWebsiteWithGemini', () => {
     expect(overCeiling.logs).not.toContain(secretKey);
     expect(overCeiling.logs).not.toContain(rawSensitiveMarker);
   });
+
+  it('skips calling Gemini when extraction quality indicates failed decoding or bot blocking', async () => {
+    const fetchSpy = vi.fn();
+
+    const decodeFailed = await analyzeWebsiteWithGemini(
+      makeInput({
+        snapshot: {
+          ...sufficientSnapshot,
+          decodedOk: false,
+          htmlDetected: false,
+          domInspectable: false,
+          extractionQuality: 'DECODE_FAILED',
+          insufficientReason: 'Failed to decompress gzip response',
+        },
+      }),
+      {
+        apiKey: 'AIzaTestKeyForQualityGate',
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      },
+    );
+    expect(decodeFailed.status).toBe('SKIPPED');
+    expect(decodeFailed.error).toContain('Failed to decompress');
+
+    const botBlocked = await analyzeWebsiteWithGemini(
+      makeInput({
+        snapshot: {
+          ...sufficientSnapshot,
+          botBlocked: true,
+          domInspectable: false,
+          extractionQuality: 'BOT_BLOCKED',
+          insufficientReason: 'Target website returned an anti-bot challenge page',
+        },
+      }),
+      {
+        apiKey: 'AIzaTestKeyForQualityGate',
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      },
+    );
+    expect(botBlocked.status).toBe('SKIPPED');
+    expect(botBlocked.error).toContain('anti-bot');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('sends NOT_INSPECTABLE instead of misleading zero body counts to Gemini for JS-rendered SPA shells like Pinterest', async () => {
+    let capturedPromptBody = '';
+    const fetchSpy = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedPromptBody = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify(validModelPayload) }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const pinterestSpaSnapshot: WebsiteContentSnapshot = {
+      ...sufficientSnapshot,
+      finalUrl: 'https://www.pinterest.com/',
+      title: 'Pinterest',
+      metaDescription: 'Discover recipes, home ideas, style inspiration and other ideas to try.',
+      hasViewportMeta: true,
+      hasCanonicalLink: true,
+      hasStructuredData: true,
+      h1Count: 0,
+      h2Count: 0,
+      h3Count: 0,
+      h1Headings: [],
+      h2Headings: [],
+      h3Headings: [],
+      linkCount: 0,
+      internalLinkCount: 0,
+      externalLinkCount: 0,
+      imageCount: 0,
+      imagesMissingAlt: 0,
+      formCount: 0,
+      hasContactForm: false,
+      wordCount: 0,
+      textExcerpt: '',
+      sufficientContent: true,
+      decodedOk: true,
+      htmlDetected: true,
+      botBlocked: false,
+      jsRenderedShell: true,
+      domInspectable: false,
+      extractionQuality: 'JS_RENDERED_SHELL',
+      extractionWarnings: [
+        'Target page appears to be a client-side JavaScript application (SPA shell). Static HTML head metadata was extracted, but rendered body elements could not be inspected.',
+      ],
+      uninspectableElements: ['H1-H6 headings', 'images and alt attributes'],
+    };
+
+    const result = await analyzeWebsiteWithGemini(
+      makeInput({ hostname: 'www.pinterest.com', snapshot: pinterestSpaSnapshot }),
+      {
+        apiKey: 'AIzaTestKeyForSpaShell',
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      },
+    );
+
+    expect(result.status).toBe('COMPLETED');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const parsedBody = JSON.parse(capturedPromptBody) as {
+      contents: Array<{ parts: Array<{ text: string }> }>;
+    };
+    const userPromptText = parsedBody.contents[0]?.parts[0]?.text ?? '';
+    expect(userPromptText).toContain('"title":"Pinterest"');
+    expect(userPromptText).toContain('"domInspectable":false');
+    expect(userPromptText).toContain('"jsRenderedShell":true');
+    expect(userPromptText).toContain('"headings":"NOT_INSPECTABLE"');
+    expect(userPromptText).toContain('"images":"NOT_INSPECTABLE"');
+    expect(userPromptText).toContain('"links":"NOT_INSPECTABLE"');
+    expect(userPromptText).not.toContain('"h1Count":0');
+    expect(userPromptText).not.toContain('"imageCount":0');
+  });
 });

@@ -35,6 +35,16 @@ export const bulkAuditBodySchema = z
   })
   .strict();
 
+export const extractionQualityStatusSchema = z.enum([
+  'COMPLETE_HTML',
+  'PARTIAL_HTML',
+  'JS_RENDERED_SHELL',
+  'BOT_BLOCKED',
+  'DECODE_FAILED',
+  'NON_HTML',
+  'UNREACHABLE',
+]);
+
 export const websiteContentSummarySchema = z.object({
   finalUrl: z.string(),
   httpStatus: z.number().int().nullable(),
@@ -46,6 +56,9 @@ export const websiteContentSummarySchema = z.object({
   h1Count: z.number().int().min(0),
   h2Count: z.number().int().min(0),
   h3Count: z.number().int().min(0),
+  h4Count: z.number().int().min(0).optional(),
+  h5Count: z.number().int().min(0).optional(),
+  h6Count: z.number().int().min(0).optional(),
   wordCount: z.number().int().min(0),
   linkCount: z.number().int().min(0),
   internalLinkCount: z.number().int().min(0),
@@ -62,6 +75,18 @@ export const websiteContentSummarySchema = z.object({
   sufficientContent: z.boolean(),
   insufficientReason: z.string().nullable(),
   fetchError: z.string().nullable(),
+  charset: z.string().nullable().optional(),
+  contentEncoding: z.string().nullable().optional(),
+  decompressedBytes: z.number().int().min(0).optional(),
+  truncated: z.boolean().optional(),
+  decodedOk: z.boolean().optional(),
+  htmlDetected: z.boolean().optional(),
+  botBlocked: z.boolean().optional(),
+  jsRenderedShell: z.boolean().optional(),
+  domInspectable: z.boolean().optional(),
+  extractionQuality: extractionQualityStatusSchema.optional(),
+  extractionWarnings: z.array(z.string()).readonly().optional(),
+  uninspectableElements: z.array(z.string()).readonly().optional(),
 });
 
 export const geminiScoreBreakdownSchema = z.object({

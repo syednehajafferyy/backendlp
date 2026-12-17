@@ -122,6 +122,61 @@ function serializeAiAnalysis(analysis: GeminiAuditAnalysis): Prisma.InputJsonObj
   };
 }
 
+function serializeContentSnapshot(
+  snapshot: CachedAuditPayload['contentSnapshot'],
+): Prisma.InputJsonObject {
+  const result: Record<string, Prisma.InputJsonValue | null> = {
+    finalUrl: snapshot.finalUrl,
+    httpStatus: snapshot.httpStatus,
+    contentType: snapshot.contentType,
+    bytesRead: snapshot.bytesRead,
+    title: snapshot.title,
+    metaDescription: snapshot.metaDescription,
+    lang: snapshot.lang,
+    h1Count: snapshot.h1Count,
+    h2Count: snapshot.h2Count,
+    h3Count: snapshot.h3Count,
+    wordCount: snapshot.wordCount,
+    linkCount: snapshot.linkCount,
+    internalLinkCount: snapshot.internalLinkCount,
+    externalLinkCount: snapshot.externalLinkCount,
+    imageCount: snapshot.imageCount,
+    imagesMissingAlt: snapshot.imagesMissingAlt,
+    formCount: snapshot.formCount,
+    hasContactForm: snapshot.hasContactForm,
+    hasMailtoLink: snapshot.hasMailtoLink,
+    hasTelLink: snapshot.hasTelLink,
+    hasViewportMeta: snapshot.hasViewportMeta,
+    hasCanonicalLink: snapshot.hasCanonicalLink,
+    hasStructuredData: snapshot.hasStructuredData,
+    sufficientContent: snapshot.sufficientContent,
+    insufficientReason: snapshot.insufficientReason,
+    fetchError: snapshot.fetchError,
+  };
+
+  if (snapshot.h4Count !== undefined) result.h4Count = snapshot.h4Count;
+  if (snapshot.h5Count !== undefined) result.h5Count = snapshot.h5Count;
+  if (snapshot.h6Count !== undefined) result.h6Count = snapshot.h6Count;
+  if (snapshot.charset !== undefined) result.charset = snapshot.charset;
+  if (snapshot.contentEncoding !== undefined) result.contentEncoding = snapshot.contentEncoding;
+  if (snapshot.decompressedBytes !== undefined) result.decompressedBytes = snapshot.decompressedBytes;
+  if (snapshot.truncated !== undefined) result.truncated = snapshot.truncated;
+  if (snapshot.decodedOk !== undefined) result.decodedOk = snapshot.decodedOk;
+  if (snapshot.htmlDetected !== undefined) result.htmlDetected = snapshot.htmlDetected;
+  if (snapshot.botBlocked !== undefined) result.botBlocked = snapshot.botBlocked;
+  if (snapshot.jsRenderedShell !== undefined) result.jsRenderedShell = snapshot.jsRenderedShell;
+  if (snapshot.domInspectable !== undefined) result.domInspectable = snapshot.domInspectable;
+  if (snapshot.extractionQuality !== undefined) result.extractionQuality = snapshot.extractionQuality;
+  if (snapshot.extractionWarnings !== undefined) {
+    result.extractionWarnings = [...snapshot.extractionWarnings];
+  }
+  if (snapshot.uninspectableElements !== undefined) {
+    result.uninspectableElements = [...snapshot.uninspectableElements];
+  }
+
+  return result;
+}
+
 function toJsonPayload(
   payload: CachedAuditPayload,
   meta: { readonly cacheKey: string; readonly fromCache: boolean },
@@ -157,7 +212,7 @@ function toJsonPayload(
     http: httpPayload,
     pageSpeed: null,
     scoring: { ...payload.scoreBreakdown },
-    contentSnapshot: { ...payload.contentSnapshot },
+    contentSnapshot: serializeContentSnapshot(payload.contentSnapshot),
     aiAnalysis: serializeAiAnalysis(payload.aiAnalysis),
   };
 }
