@@ -92,52 +92,110 @@ function createNodemailerTransport(env: AppEnv): MailTransportAdapter {
   };
 }
 
-function extractGeminiEmailContext(rawPayload: unknown): {
-  readonly auditEngine: 'GEMINI' | 'PAGESPEED';
+function extractAuditEmailContext(rawPayload: unknown): {
+  readonly auditEngine: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED';
+  readonly lighthouseMetricsMeasured: boolean;
+  readonly overallGrade: string | null;
   readonly aiSummary: string | null;
   readonly aiOutreachAngle: string | null;
   readonly aiFindings: ReadonlyArray<AuditEmailFindingSummary>;
 } {
   if (typeof rawPayload !== 'object' || rawPayload === null || Array.isArray(rawPayload)) {
-    return { auditEngine: 'PAGESPEED', aiSummary: null, aiOutreachAngle: null, aiFindings: [] };
+    return {
+      auditEngine: 'PAGESPEED',
+      lighthouseMetricsMeasured: true,
+      overallGrade: null,
+      aiSummary: null,
+      aiOutreachAngle: null,
+      aiFindings: [],
+    };
   }
   const rec = rawPayload as Record<string, unknown>;
-  const auditEngine = rec.auditEngine === 'GEMINI' ? 'GEMINI' : 'PAGESPEED';
+  const auditEngine: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED' =
+    rec.auditEngine === 'LEADSCOPE_V2'
+      ? 'LEADSCOPE_V2'
+      : rec.auditEngine === 'GEMINI'
+        ? 'GEMINI'
+        : 'PAGESPEED';
+  const lighthouseMetricsMeasured =
+    typeof rec.lighthouseMetricsMeasured === 'boolean'
+      ? rec.lighthouseMetricsMeasured
+      : auditEngine === 'PAGESPEED';
+
+  const seoAudit =
+    typeof rec.seoAudit === 'object' && rec.seoAudit !== null && !Array.isArray(rec.seoAudit)
+      ? (rec.seoAudit as Record<string, unknown>)
+      : null;
+  const overallGrade =
+    seoAudit && typeof seoAudit.overallGrade === 'string' ? seoAudit.overallGrade : null;
+
   const ai =
     typeof rec.aiAnalysis === 'object' && rec.aiAnalysis !== null && !Array.isArray(rec.aiAnalysis)
       ? (rec.aiAnalysis as Record<string, unknown>)
       : null;
 
-  if (!ai || ai.status !== 'COMPLETED') {
-    return { auditEngine, aiSummary: null, aiOutreachAngle: null, aiFindings: [] };
-  }
-
-  const aiSummary = typeof ai.summary === 'string' ? ai.summary : null;
-  const aiOutreachAngle = typeof ai.outreachAngle === 'string' ? ai.outreachAngle : null;
-  const rawFindings = Array.isArray(ai.findings) ? ai.findings : [];
   const aiFindings: AuditEmailFindingSummary[] = [];
+  let aiSummary: string | null = null;
+  let aiOutreachAngle: string | null = null;
 
-  for (const item of rawFindings) {
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
-    const f = item as Record<string, unknown>;
-    if (
-      typeof f.category === 'string' &&
-      typeof f.severity === 'string' &&
-      typeof f.title === 'string' &&
-      typeof f.evidence === 'string' &&
-      typeof f.recommendation === 'string'
-    ) {
-      aiFindings.push({
-        category: f.category,
-        severity: f.severity,
-        title: f.title,
-        evidence: f.evidence,
-        recommendation: f.recommendation,
-      });
+  if (ai && ai.status === 'COMPLETED') {
+    aiSummary = typeof ai.summary === 'string' ? ai.summary : null;
+    aiOutreachAngle = typeof ai.outreachAngle === 'string' ? ai.outreachAngle : null;
+    const rawFindings = Array.isArray(ai.findings) ? ai.findings : [];
+    for (const item of rawFindings) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+      const f = item as Record<string, unknown>;
+      if (
+        typeof f.category === 'string' &&
+        typeof f.severity === 'string' &&
+        typeof f.title === 'string' &&
+        typeof f.evidence === 'string' &&
+        typeof f.recommendation === 'string'
+      ) {
+        aiFindings.push({
+          category: f.category,
+          severity: f.severity,
+          title: f.title,
+          evidence: f.evidence,
+          recommendation: f.recommendation,
+        });
+      }
     }
   }
 
-  return { auditEngine, aiSummary, aiOutreachAngle, aiFindings };
+  // Fallback to verified failed/warning SEO checks when AI synthesis was unavailable/failed
+  if (aiFindings.length === 0 && seoAudit && Array.isArray(seoAudit.checks)) {
+    for (const rawCheck of seoAudit.checks) {
+      if (typeof rawCheck !== 'object' || rawCheck === null || Array.isArray(rawCheck)) continue;
+      const c = rawCheck as Record<string, unknown>;
+      if (
+        (c.status === 'FAILED' || c.status === 'WARNING') &&
+        typeof c.category === 'string' &&
+        typeof c.severity === 'string' &&
+        typeof c.name === 'string' &&
+        typeof c.evidence === 'string' &&
+        typeof c.recommendedFix === 'string'
+      ) {
+        aiFindings.push({
+          category: c.category.toUpperCase(),
+          severity: c.severity,
+          title: c.name,
+          evidence: c.evidence,
+          recommendation: c.recommendedFix,
+        });
+        if (aiFindings.length >= 4) break;
+      }
+    }
+  }
+
+  return {
+    auditEngine,
+    lighthouseMetricsMeasured,
+    overallGrade,
+    aiSummary,
+    aiOutreachAngle,
+    aiFindings,
+  };
 }
 
 export function createMailService(deps: MailServiceDependencies) {
@@ -182,7 +240,7 @@ export function createMailService(deps: MailServiceDependencies) {
         body.recipientEmail ?? accessibleLead.contactEmail,
       );
 
-      const geminiContext = extractGeminiEmailContext(latestAudit.rawPayload);
+      const auditContext = extractAuditEmailContext(latestAudit.rawPayload);
 
       const rendered = renderAuditOutreachEmail({
         workspaceName,
@@ -196,10 +254,12 @@ export function createMailService(deps: MailServiceDependencies) {
         opportunityScore: accessibleLead.score,
         executedAtIso: latestAudit.executedAt.toISOString(),
         customMessage: body.customMessage,
-        auditEngine: geminiContext.auditEngine,
-        aiSummary: geminiContext.aiSummary,
-        aiOutreachAngle: geminiContext.aiOutreachAngle,
-        aiFindings: geminiContext.aiFindings,
+        auditEngine: auditContext.auditEngine,
+        lighthouseMetricsMeasured: auditContext.lighthouseMetricsMeasured,
+        overallGrade: auditContext.overallGrade,
+        aiSummary: auditContext.aiSummary,
+        aiOutreachAngle: auditContext.aiOutreachAngle,
+        aiFindings: auditContext.aiFindings,
       });
 
       const transport = resolveTransport();

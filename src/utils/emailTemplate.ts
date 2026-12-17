@@ -20,7 +20,9 @@ export interface AuditEmailTemplateInput {
   readonly opportunityScore: number;
   readonly executedAtIso: string;
   readonly customMessage?: string;
-  readonly auditEngine?: 'GEMINI' | 'PAGESPEED';
+  readonly auditEngine?: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED';
+  readonly lighthouseMetricsMeasured?: boolean;
+  readonly overallGrade?: string | null;
   readonly aiSummary?: string | null;
   readonly aiOutreachAngle?: string | null;
   readonly aiFindings?: ReadonlyArray<AuditEmailFindingSummary>;
@@ -55,20 +57,26 @@ export function renderAuditOutreachEmail(
   const seoColor = getScoreBadgeColor(input.seoScore);
   const httpLabel = input.httpStatus !== null ? `HTTP ${input.httpStatus}` : 'Unreachable';
 
+  const isV2Audit = input.auditEngine === 'LEADSCOPE_V2';
   const isGeminiAudit = input.auditEngine === 'GEMINI';
+  const showLighthouseScores =
+    input.lighthouseMetricsMeasured ?? (!isGeminiAudit);
   const safeAiSummary = input.aiSummary ? escapeHtml(input.aiSummary) : null;
   const safeOutreachAngle = input.aiOutreachAngle ? escapeHtml(input.aiOutreachAngle) : null;
   const topFindings = (input.aiFindings ?? []).slice(0, 4);
+  const gradeLabel = input.overallGrade ? ` (Grade ${escapeHtml(input.overallGrade)})` : '';
 
   const subject = sanitizeHeaderValue(
-    isGeminiAudit
+    isV2Audit || isGeminiAudit
       ? `Website Audit & Optimization Report for ${input.companyName} (${input.domain})`
       : `Website Performance & Security Audit for ${input.companyName} (${input.domain})`,
   );
 
-  const introParagraph = isGeminiAudit
-    ? `We reviewed <strong>${safeDomain}</strong> using independent SSL/HTTP diagnostics and an AI-assisted analysis of your live website content, structure, SEO metadata, accessibility, and conversion signals.`
-    : `We ran an automated SSL, speed, and SEO diagnostic on <strong>${safeDomain}</strong> and identified concrete optimization opportunities to improve search visibility and visitor conversion.`;
+  const introParagraph = isV2Audit
+    ? `We ran a comprehensive 10-category technical SEO, security, performance, and content audit on <strong>${safeDomain}</strong> and compiled prioritized optimization recommendations.`
+    : isGeminiAudit
+      ? `We reviewed <strong>${safeDomain}</strong> using independent SSL/HTTP diagnostics and an AI-assisted analysis of your live website content, structure, SEO metadata, accessibility, and conversion signals.`
+      : `We ran an automated SSL, speed, and SEO diagnostic on <strong>${safeDomain}</strong> and identified concrete optimization opportunities to improve search visibility and visitor conversion.`;
 
   const customMessageHtml = safeCustomMessage
     ? `<tr>
@@ -80,7 +88,7 @@ export function renderAuditOutreachEmail(
        </tr>`
     : '';
 
-  const legacyScoreRowHtml = isGeminiAudit
+  const legacyScoreRowHtml = !showLighthouseScores
     ? ''
     : `<tr>
                     <td width="50%" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;text-align:center;">
@@ -88,18 +96,18 @@ export function renderAuditOutreachEmail(
                       <div style="margin-top:6px;font-size:28px;font-weight:700;color:${perfColor};">${input.performanceScore}/100</div>
                     </td>
                     <td width="50%" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;text-align:center;">
-                      <div style="font-size:12px;text-transform:uppercase;color:#64748b;font-weight:600;">SEO Score</div>
+                      <div style="font-size:12px;text-transform:uppercase;color:#64748b;font-weight:600;">Lighthouse SEO Score</div>
                       <div style="margin-top:6px;font-size:28px;font-weight:700;color:${seoColor};">${input.seoScore}/100</div>
                     </td>
                   </tr>`;
 
   const geminiFindingsHtml =
-    isGeminiAudit && (safeAiSummary || topFindings.length > 0 || safeOutreachAngle)
+    (isV2Audit || isGeminiAudit) && (safeAiSummary || topFindings.length > 0 || safeOutreachAngle)
       ? `<tr>
            <td style="padding:0 28px 20px 28px;">
              <div style="border:1px solid #e2e8f0;border-radius:8px;padding:16px;background-color:#f8fafc;">
                <div style="font-size:12px;text-transform:uppercase;color:#64748b;font-weight:700;letter-spacing:0.04em;">
-                 AI Website Audit Findings (Gemini)
+                 ${isV2Audit ? 'Verified Audit Findings & Recommendations' : 'AI Website Audit Findings (Gemini)'}
                </div>
                ${safeAiSummary ? `<p style="margin:8px 0 0 0;font-size:14px;line-height:1.5;color:#0f172a;">${safeAiSummary}</p>` : ''}
                ${
@@ -165,7 +173,7 @@ export function renderAuditOutreachEmail(
                     <td width="50%" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;text-align:center;">
                       <div style="font-size:12px;text-transform:uppercase;color:#64748b;font-weight:600;">Response Time</div>
                       <div style="margin-top:6px;font-size:22px;font-weight:700;color:#0f172a;">${input.responseTimeMs} ms</div>
-                      <div style="margin-top:4px;font-size:12px;color:#64748b;">Opportunity Index: ${input.opportunityScore}/100</div>
+                      <div style="margin-top:4px;font-size:12px;color:#64748b;">${isV2Audit ? `SEO Audit Score: ${input.opportunityScore}/100${gradeLabel}` : `Opportunity Index: ${input.opportunityScore}/100`}</div>
                     </td>
                   </tr>
                 </table>
@@ -195,14 +203,28 @@ export function renderAuditOutreachEmail(
     `Audit Date: ${input.executedAtIso.slice(0, 10)}`,
     '',
     ...(input.customMessage ? [input.customMessage, ''] : []),
-    ...(isGeminiAudit
+    ...(isV2Audit || isGeminiAudit
       ? [
           'Independently Measured Technical Data:',
+          ...(showLighthouseScores
+            ? [
+                `- Performance Score : ${input.performanceScore}/100`,
+                `- Lighthouse SEO    : ${input.seoScore}/100`,
+              ]
+            : []),
           `- SSL Status        : ${sslLabel} (${httpLabel})`,
           `- Response Time     : ${input.responseTimeMs} ms`,
-          `- Opportunity Index : ${input.opportunityScore}/100`,
+          `- ${isV2Audit ? 'Overall SEO Score' : 'Opportunity Index'} : ${input.opportunityScore}/100${input.overallGrade ? ` (${input.overallGrade})` : ''}`,
           '',
-          ...(input.aiSummary ? ['AI Website Audit Summary (Gemini):', input.aiSummary, ''] : []),
+          ...(input.aiSummary
+            ? [
+                isV2Audit
+                  ? 'Executive Audit Summary:'
+                  : 'AI Website Audit Summary (Gemini):',
+                input.aiSummary,
+                '',
+              ]
+            : []),
           ...(topFindings.length > 0
             ? [
                 'Key Findings:',

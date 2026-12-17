@@ -15,6 +15,27 @@ export const MAX_AUDIT_REDIRECTS = 3;
 
 const REDIRECT_STATUS_CODES = new Set<number>([301, 302, 303, 307, 308]);
 
+export interface CapturedResponseHeaders {
+  readonly strictTransportSecurity: string | null;
+  readonly contentSecurityPolicy: string | null;
+  readonly xFrameOptions: string | null;
+  readonly xContentTypeOptions: string | null;
+  readonly referrerPolicy: string | null;
+  readonly permissionsPolicy: string | null;
+  readonly xRobotsTag: string | null;
+  readonly contentEncoding: string | null;
+  readonly cacheControl: string | null;
+  readonly server: string | null;
+}
+
+export interface HttpToHttpsRedirectResult {
+  readonly tested: boolean;
+  readonly redirectsToHttps: boolean;
+  readonly statusCode: number | null;
+  readonly location: string | null;
+  readonly error: string | null;
+}
+
 export interface TlsProbeResult {
   readonly sslValid: boolean;
   readonly sslExpiresAt: string | null;
@@ -30,6 +51,8 @@ export interface HttpProbeResult {
   readonly finalUrl: string;
   readonly redirectChain: ReadonlyArray<string>;
   readonly httpError: string | null;
+  readonly responseHeaders?: CapturedResponseHeaders;
+  readonly httpToHttpsRedirect?: HttpToHttpsRedirectResult;
 }
 
 export interface DomainHealthProbeResult extends TlsProbeResult, HttpProbeResult {}
@@ -46,12 +69,47 @@ export interface DomainProbeOptions {
     target: ValidatedResolvedHost,
     timeoutMs: number,
   ) => Promise<SingleHttpHopResult>;
+  readonly skipHttpToHttpsCheck?: boolean;
 }
 
 export interface SingleHttpHopResult {
   readonly statusCode: number;
   readonly locationHeader: string | null;
   readonly elapsedMs: number;
+  readonly headers?: CapturedResponseHeaders;
+}
+
+function readSingleHeader(
+  headers: http.IncomingHttpHeaders,
+  name: string,
+): string | null {
+  const val = headers[name.toLowerCase()];
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed.length > 0 ? trimmed.slice(0, 500) : null;
+  }
+  if (Array.isArray(val) && val.length > 0) {
+    const joined = val.join(', ').trim();
+    return joined.length > 0 ? joined.slice(0, 500) : null;
+  }
+  return null;
+}
+
+export function extractCapturedHeaders(
+  headers: http.IncomingHttpHeaders,
+): CapturedResponseHeaders {
+  return {
+    strictTransportSecurity: readSingleHeader(headers, 'strict-transport-security'),
+    contentSecurityPolicy: readSingleHeader(headers, 'content-security-policy'),
+    xFrameOptions: readSingleHeader(headers, 'x-frame-options'),
+    xContentTypeOptions: readSingleHeader(headers, 'x-content-type-options'),
+    referrerPolicy: readSingleHeader(headers, 'referrer-policy'),
+    permissionsPolicy: readSingleHeader(headers, 'permissions-policy'),
+    xRobotsTag: readSingleHeader(headers, 'x-robots-tag'),
+    contentEncoding: readSingleHeader(headers, 'content-encoding'),
+    cacheControl: readSingleHeader(headers, 'cache-control'),
+    server: readSingleHeader(headers, 'server'),
+  };
 }
 
 function createPinnedLookup(resolvedIp: string, family: 4 | 6): LookupFunction {
@@ -220,8 +278,9 @@ export function defaultSingleHttpHop(
     const pinnedLookup = createPinnedLookup(target.resolvedIp, target.family);
     const commonHeaders = {
       Host: target.hostname,
-      'User-Agent': 'LeadPulse-AuditBot/1.0',
+      'User-Agent': 'LeadScope-AuditBot/2.0',
       Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+      'Accept-Encoding': 'gzip, deflate, br',
     };
 
     const onResponse = (res: http.IncomingMessage): void => {
@@ -232,12 +291,12 @@ export function defaultSingleHttpHop(
         typeof rawLocation === 'string' && rawLocation.length > 0
           ? rawLocation
           : null;
+      const headers = extractCapturedHeaders(res.headers);
 
-      // Immediately discard body to avoid buffering untrusted responses
       res.resume();
       res.destroy();
 
-      finishOk({ statusCode, locationHeader, elapsedMs });
+      finishOk({ statusCode, locationHeader, elapsedMs, headers });
     };
 
     const req =
@@ -284,6 +343,56 @@ export function defaultSingleHttpHop(
 }
 
 /**
+ * Probes port 80 (`http://`) on the validated host to verify whether plaintext HTTP
+ * redirects cleanly to HTTPS (never throws; returns honest `tested: false` on timeout).
+ */
+export async function probeHttpToHttpsRedirect(
+  target: ValidatedResolvedHost,
+  timeoutMs = 3_500,
+  singleHop: (
+    hopTarget: ValidatedResolvedHost,
+    hopTimeoutMs: number,
+  ) => Promise<SingleHttpHopResult> = defaultSingleHttpHop,
+): Promise<HttpToHttpsRedirectResult> {
+  const httpTarget: ValidatedResolvedHost = {
+    ...target,
+    protocol: 'http:',
+    port: 80,
+    normalizedUrl: `http://${target.hostname}${target.path}`,
+  };
+
+  try {
+    const hop = await singleHop(httpTarget, timeoutMs);
+    const isRedirect = REDIRECT_STATUS_CODES.has(hop.statusCode) && hop.locationHeader !== null;
+    let redirectsToHttps = false;
+    if (isRedirect && hop.locationHeader) {
+      try {
+        const resolved = new URL(hop.locationHeader, httpTarget.normalizedUrl);
+        redirectsToHttps = resolved.protocol === 'https:';
+      } catch {
+        redirectsToHttps = hop.locationHeader.trim().toLowerCase().startsWith('https://');
+      }
+    }
+
+    return {
+      tested: true,
+      redirectsToHttps,
+      statusCode: hop.statusCode,
+      location: hop.locationHeader,
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      tested: false,
+      redirectsToHttps: false,
+      statusCode: null,
+      location: null,
+      error: err instanceof Error ? err.message : 'HTTP port 80 unreachable',
+    };
+  }
+}
+
+/**
  * Executes an IP-pinned HTTP/HTTPS probe while re-running full SSRF + DNS validation
  * on every redirect hop (blocking redirects to localhost, private networks, metadata IPs,
  * unsafe ports, or non-HTTP(S) protocols).
@@ -300,6 +409,7 @@ export async function probeHttpSafely(
   let currentTarget = initialTarget;
   const redirectChain: string[] = [];
   let totalElapsedMs = 0;
+  let lastHeaders: CapturedResponseHeaders | undefined;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     let response: SingleHttpHopResult;
@@ -312,10 +422,14 @@ export async function probeHttpSafely(
         finalUrl: currentTarget.normalizedUrl,
         redirectChain,
         httpError: err instanceof Error ? err.message : 'HTTP probe failed',
+        ...(lastHeaders ? { responseHeaders: lastHeaders } : {}),
       };
     }
 
     totalElapsedMs += response.elapsedMs;
+    if (response.headers) {
+      lastHeaders = response.headers;
+    }
 
     if (REDIRECT_STATUS_CODES.has(response.statusCode) && response.locationHeader) {
       if (hop >= maxRedirects) {
@@ -325,6 +439,7 @@ export async function probeHttpSafely(
           finalUrl: currentTarget.normalizedUrl,
           redirectChain,
           httpError: `Exceeded maximum redirect limit (${maxRedirects})`,
+          ...(lastHeaders ? { responseHeaders: lastHeaders } : {}),
         };
       }
 
@@ -341,7 +456,6 @@ export async function probeHttpSafely(
         );
       }
 
-      // Mandatory SSRF + DNS revalidation of EVERY redirect destination!
       const nextTarget = await resolveAndValidateHost(nextAbsoluteUrl, dnsLookup);
       redirectChain.push(nextTarget.normalizedUrl);
       currentTarget = nextTarget;
@@ -354,6 +468,7 @@ export async function probeHttpSafely(
       finalUrl: currentTarget.normalizedUrl,
       redirectChain,
       httpError: null,
+      ...(lastHeaders ? { responseHeaders: lastHeaders } : {}),
     };
   }
 
@@ -363,6 +478,7 @@ export async function probeHttpSafely(
     finalUrl: currentTarget.normalizedUrl,
     redirectChain,
     httpError: 'Redirect loop terminated',
+    ...(lastHeaders ? { responseHeaders: lastHeaders } : {}),
   };
 }
 
@@ -372,14 +488,19 @@ export async function probeDomainHealth(
 ): Promise<DomainHealthProbeResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const tlsProbe = options.tlsProbeImpl ?? defaultTlsProbe;
+  const singleHop = options.singleHttpHopImpl ?? defaultSingleHttpHop;
 
-  const [tlsResult, httpResult] = await Promise.all([
+  const [tlsResult, httpResult, httpToHttpsRedirect] = await Promise.all([
     tlsProbe(target, timeoutMs),
     probeHttpSafely(target, options),
+    options.skipHttpToHttpsCheck
+      ? Promise.resolve<HttpToHttpsRedirectResult | undefined>(undefined)
+      : probeHttpToHttpsRedirect(target, Math.min(timeoutMs, 3_500), singleHop),
   ]);
 
   return {
     ...tlsResult,
     ...httpResult,
+    ...(httpToHttpsRedirect ? { httpToHttpsRedirect } : {}),
   };
 }

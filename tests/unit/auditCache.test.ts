@@ -12,6 +12,11 @@ import type { AuthenticatedUser } from '../../src/types/express';
 import { ApiError } from '../../src/utils/ApiError';
 import { GEMINI_ANALYSIS_DISCLAIMER } from '../../src/utils/geminiAudit';
 import { createLogger } from '../../src/utils/logger';
+import {
+  createUnavailableDualPageSpeedReport,
+  type DualPageSpeedReport,
+} from '../../src/utils/pageSpeed';
+import type { TechnicalCrawlSignals } from '../../src/utils/technicalChecks';
 import type { WebsiteContentSnapshot } from '../../src/utils/websiteContent';
 
 interface InMemoryRedisFixture {
@@ -99,7 +104,169 @@ function createFakeTtlRedis(initiallyReady = true): InMemoryRedisFixture {
   };
 }
 
-describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, corruption, outage)', () => {
+const sampleTechnicalSignals: TechnicalCrawlSignals = {
+  robotsTxt: {
+    tested: true,
+    url: 'https://acme-school.org/robots.txt',
+    httpStatus: 200,
+    exists: true,
+    blocksAllCrawlers: false,
+    disallowedPathCount: 1,
+    sitemapUrls: ['https://acme-school.org/sitemap.xml'],
+    error: null,
+  },
+  sitemapXml: {
+    tested: true,
+    url: 'https://acme-school.org/sitemap.xml',
+    httpStatus: 200,
+    exists: true,
+    validXml: true,
+    sitemapType: 'urlset',
+    urlCount: 24,
+    error: null,
+  },
+  sampledLinks: {
+    testedCount: 2,
+    okCount: 2,
+    redirectedCount: 0,
+    brokenCount: 0,
+    unverifiedCount: 0,
+    items: [
+      {
+        url: 'https://acme-school.org/admissions',
+        linkType: 'internal',
+        statusCode: 200,
+        redirected: false,
+        finalUrl: 'https://acme-school.org/admissions',
+        outcome: 'OK',
+        note: null,
+      },
+      {
+        url: 'https://acme-school.org/curriculum',
+        linkType: 'internal',
+        statusCode: 200,
+        redirected: false,
+        finalUrl: 'https://acme-school.org/curriculum',
+        outcome: 'OK',
+        note: null,
+      },
+    ],
+  },
+};
+
+const sampleDualPageSpeed: DualPageSpeedReport = {
+  status: 'COMPLETED',
+  apiKeyConfigured: true,
+  targetUrl: 'https://acme-school.org',
+  fetchedAt: '2026-12-17T06:00:00.000Z',
+  mobile: {
+    strategy: 'mobile',
+    status: 'COMPLETED',
+    finalUrl: 'https://acme-school.org/',
+    fetchTime: '2026-12-17T06:00:00.000Z',
+    scores: { performance: 82, accessibility: 94, bestPractices: 96, seo: 92 },
+    labMetrics: {
+      lcp: '2.2 s',
+      lcpMs: 2200,
+      fcp: '1.3 s',
+      fcpMs: 1300,
+      cls: '0.02',
+      clsValue: 0.02,
+      tbt: '140 ms',
+      tbtMs: 140,
+      speedIndex: '2.7 s',
+      speedIndexMs: 2700,
+      tti: '3.0 s',
+      ttiMs: 3000,
+      ttfb: '180 ms',
+      ttfbMs: 180,
+    },
+    fieldMetrics: null,
+    oversizedImages: { opportunityCount: 0, totalSavingsBytes: 0, auditIds: [] },
+    error: null,
+  },
+  desktop: {
+    strategy: 'desktop',
+    status: 'COMPLETED',
+    finalUrl: 'https://acme-school.org/',
+    fetchTime: '2026-12-17T06:00:00.000Z',
+    scores: { performance: 95, accessibility: 96, bestPractices: 100, seo: 92 },
+    labMetrics: {
+      lcp: '1.1 s',
+      lcpMs: 1100,
+      fcp: '0.6 s',
+      fcpMs: 600,
+      cls: '0.01',
+      clsValue: 0.01,
+      tbt: '40 ms',
+      tbtMs: 40,
+      speedIndex: '1.4 s',
+      speedIndexMs: 1400,
+      tti: '1.5 s',
+      ttiMs: 1500,
+      ttfb: '150 ms',
+      ttfbMs: 150,
+    },
+    fieldMetrics: null,
+    oversizedImages: { opportunityCount: 0, totalSavingsBytes: 0, auditIds: [] },
+    error: null,
+  },
+};
+
+function makeSnapshot(protocol: 'https' | 'http' = 'https'): WebsiteContentSnapshot {
+  return {
+    finalUrl: `${protocol}://acme-school.org/`,
+    httpStatus: 200,
+    contentType: 'text/html; charset=utf-8',
+    bytesRead: 1600,
+    title: 'Acme School — Accredited K-12 STEM Academy',
+    metaDescription:
+      'Accredited K-12 STEM programs featuring robotics labs, college prep mentoring, and hands-on engineering workshops.',
+    lang: 'en',
+    h1Count: 1,
+    h2Count: 2,
+    h3Count: 1,
+    h1Headings: ['Acme School STEM Academy'],
+    h2Headings: ['Admissions', 'Curriculum'],
+    h3Headings: ['Robotics Lab'],
+    sampleLinks: ['Admissions (/admissions)'],
+    sampledLinkCandidates: [
+      { url: `${protocol}://acme-school.org/admissions`, linkType: 'internal' },
+    ],
+    textExcerpt:
+      'Acme School offers hands-on STEM education, robotics labs, and personalized mentoring for students across grades K through 12.',
+    wordCount: 340,
+    staticWordCount: 340,
+    renderedWordCount: null,
+    mainContentWordCount: 290,
+    linkCount: 6,
+    internalLinkCount: 5,
+    externalLinkCount: 1,
+    imageCount: 4,
+    imagesMissingAlt: 1,
+    imagesEmptyAlt: 0,
+    imagesDescriptiveAlt: 3,
+    imagesWithDimensions: 4,
+    formCount: 1,
+    hasContactForm: true,
+    hasMailtoLink: false,
+    hasTelLink: false,
+    hasViewportMeta: true,
+    viewportContent: 'width=device-width, initial-scale=1',
+    viewportBlocksZoom: false,
+    hasCanonicalLink: true,
+    canonicalUrl: `${protocol}://acme-school.org/`,
+    hasStructuredData: false,
+    sufficientContent: true,
+    insufficientReason: null,
+    fetchError: null,
+    domInspectable: true,
+    extractionSource: 'HTTP_STATIC',
+    extractionQuality: 'COMPLETE_HTML',
+  };
+}
+
+describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior', () => {
   const env = parseEnv({
     NODE_ENV: 'test',
     PORT: '4000',
@@ -216,8 +383,8 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
     return { models, getCredits: () => credits };
   }
 
-  it('caches under exact key audit:domain:{hostname} for 24h, serves hits with 0 credits, and recomputes after 24h expiry without calling PageSpeed', async () => {
-    expect(buildAuditCacheKey('Acme-School.ORG')).toBe('audit:domain:acme-school.org');
+  it('caches under versioned key audit:v2:domain:{hostname} for 24h, preserves auditedAt on hits, supports forceRefresh, and recomputes after expiry', async () => {
+    expect(buildAuditCacheKey('Acme-School.ORG')).toBe('audit:v2:domain:acme-school.org');
     expect(AUDIT_CACHE_TTL_SECONDS).toBe(86_400);
 
     const redisFixture = createFakeTtlRedis(true);
@@ -235,66 +402,34 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
       redirectChain: [],
       httpError: null,
     }));
-    const snapshotSpy = vi.fn(async (): Promise<WebsiteContentSnapshot> => ({
-      finalUrl: 'https://acme-school.org/',
-      httpStatus: 200,
-      contentType: 'text/html',
-      bytesRead: 1600,
-      title: 'Acme School — STEM Academy',
-      metaDescription: 'Accredited K-12 STEM programs.',
-      lang: 'en',
-      h1Count: 1,
-      h2Count: 2,
-      h3Count: 1,
-      h1Headings: ['Acme School STEM Academy'],
-      h2Headings: ['Admissions', 'Curriculum'],
-      h3Headings: ['Robotics Lab'],
-      sampleLinks: ['Admissions (/admissions)'],
-      textExcerpt:
-        'Acme School offers hands-on STEM education, robotics labs, and personalized mentoring for students across grades K through 12.',
-      wordCount: 20,
-      linkCount: 6,
-      internalLinkCount: 5,
-      externalLinkCount: 1,
-      imageCount: 4,
-      imagesMissingAlt: 2,
-      formCount: 1,
-      hasContactForm: true,
-      hasMailtoLink: false,
-      hasTelLink: false,
-      hasViewportMeta: true,
-      hasCanonicalLink: false,
-      hasStructuredData: false,
-      sufficientContent: true,
-      insufficientReason: null,
-      fetchError: null,
-    }));
+    const snapshotSpy = vi.fn(async () => makeSnapshot('https'));
+    const dualPageSpeedSpy = vi.fn(async () => sampleDualPageSpeed);
+    const crawlSpy = vi.fn(async () => sampleTechnicalSignals);
     const geminiSpy = vi.fn(async () => ({
       status: 'COMPLETED' as const,
       provider: 'gemini' as const,
       model: 'gemini-flash-lite-latest',
-      source: 'GEMINI_PRIMARY_AUDIT' as const,
+      source: 'GEMINI_GROUNDED_SUMMARY' as const,
       disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
-      analyzedAt: '2026-12-14T06:00:00.000Z',
-      summary: 'Clear STEM positioning with missing canonical link and image alt attributes.',
+      analyzedAt: '2026-12-17T06:00:00.000Z',
+      summary: 'Strong STEM academy website with minor alt text and schema gaps.',
       businessContext: 'K-12 STEM academy.',
-      strengths: ['Valid TLSv1.3 certificate and clear contact form.'],
+      strengths: ['Valid TLSv1.3 certificate and solid mobile/desktop PageSpeed scores.'],
       findings: [
         {
-          category: 'SEO' as const,
+          checkId: 'img.missing_alt',
+          category: 'ACCESSIBILITY' as const,
           severity: 'MEDIUM' as const,
-          title: 'Missing canonical link',
-          evidence: 'hasCanonicalLink is false in extracted HTML.',
-          explanation: 'Search crawlers lack an explicit canonical URL signal.',
-          recommendation: 'Add a canonical link element in the document head.',
+          title: 'One image missing alt attribute',
+          evidence: '1 of 4 images lacks an alt attribute.',
+          explanation: 'Missing alt text weakens image accessibility.',
+          recommendation: 'Add descriptive alt text to all informative images.',
         },
       ],
-      outreachAngle: 'Offer on-page SEO and accessibility quick wins for admissions visibility.',
+      prioritizedActionPlan: [],
+      outreachAngle: 'Offer quick image alt and Schema.org markup enhancements.',
       error: null,
     }));
-    const pageSpeedSpy = vi.fn(async () => {
-      throw new Error('PageSpeed must NOT be called by primary Gemini audit engine');
-    });
 
     const service = createAuditEngineService({
       models,
@@ -303,46 +438,66 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
       logger: createLogger({ level: 'silent' }),
       dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       domainProbe: probeSpy,
-      pageSpeedClient: pageSpeedSpy,
+      dualPageSpeedClient: dualPageSpeedSpy,
+      technicalSignalsCollector: crawlSpy,
       websiteSnapshotFetcher: snapshotSpy,
+      browserRenderer: null,
       geminiAnalyzer: geminiSpy,
     });
 
-    // 1. Cold miss -> live Gemini audit, writes Redis EX 86400, charges 1 credit, zero PageSpeed calls
+    // 1. Cold miss -> live v2 audit, writes Redis EX 86400, charges 1 credit
     const first = await service.runSingleAudit(managerUser, leadId, false);
     expect(first.fromCache).toBe(false);
     expect(first.creditCharged).toBe(1);
     expect(getCredits()).toBe(4);
-    expect(pageSpeedSpy).not.toHaveBeenCalled();
+    expect(first.report.performanceScore).toBe(82);
+    expect(first.report.seoScore).toBe(92);
+    expect(dualPageSpeedSpy).toHaveBeenCalledTimes(1);
+    expect(crawlSpy).toHaveBeenCalledTimes(1);
     expect(redisFixture.manager.client.set).toHaveBeenCalledWith(
-      'audit:domain:acme-school.org',
+      'audit:v2:domain:acme-school.org',
       expect.any(String),
       'EX',
       86_400,
     );
 
-    // 2. Warm hit -> returns cached payload, 0 external calls, 0 credits deducted
+    const firstRaw = first.report.rawPayload as Record<string, unknown>;
+    expect(firstRaw.scoringVersion).toBe('2.0.0');
+    expect(firstRaw.auditEngine).toBe('LEADSCOPE_V2');
+    const originalAuditedAt = firstRaw.auditedAt;
+
+    // 2. Warm hit -> 0 external calls, 0 credits deducted, original auditedAt preserved
     const second = await service.runSingleAudit(managerUser, leadId, false);
     expect(second.fromCache).toBe(true);
     expect(second.creditCharged).toBe(0);
     expect(getCredits()).toBe(4);
     expect(probeSpy).toHaveBeenCalledTimes(1);
-    expect(snapshotSpy).toHaveBeenCalledTimes(1);
+    expect(dualPageSpeedSpy).toHaveBeenCalledTimes(1);
     expect(geminiSpy).toHaveBeenCalledTimes(1);
+    expect((second.report.rawPayload as Record<string, unknown>).auditedAt).toBe(
+      originalAuditedAt,
+    );
 
-    // 3. Advance clock past 24h -> cache expires -> fresh live audit runs
+    // 3. Force Refresh -> bypasses cache and runs fresh audit
+    const forced = await service.runSingleAudit(managerUser, leadId, true);
+    expect(forced.fromCache).toBe(false);
+    expect(forced.creditCharged).toBe(1);
+    expect(getCredits()).toBe(3);
+    expect(probeSpy).toHaveBeenCalledTimes(2);
+    expect(dualPageSpeedSpy).toHaveBeenCalledTimes(2);
+
+    // 4. Advance clock past 24h -> cache expires -> fresh live audit runs
     redisFixture.advanceTimeMs(86_401 * 1000);
     const afterExpiry = await service.runSingleAudit(managerUser, leadId, false);
     expect(afterExpiry.fromCache).toBe(false);
     expect(afterExpiry.creditCharged).toBe(1);
-    expect(getCredits()).toBe(3);
-    expect(probeSpy).toHaveBeenCalledTimes(2);
-    expect(geminiSpy).toHaveBeenCalledTimes(2);
+    expect(getCredits()).toBe(2);
+    expect(probeSpy).toHaveBeenCalledTimes(3);
   });
 
   it('evicts corrupted Redis cache JSON and never treats Redis unavailability as a cache hit', async () => {
     const redisFixture = createFakeTtlRedis(true);
-    redisFixture.store.set('audit:domain:acme-school.org', {
+    redisFixture.store.set('audit:v2:domain:acme-school.org', {
       value: '{"corrupted":true}',
       expiresAtMs: Date.now() + 60_000,
     });
@@ -367,52 +522,23 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         redirectChain: [],
         httpError: null,
       }),
-      websiteSnapshotFetcher: async () => ({
-        finalUrl: 'https://acme-school.org/',
-        httpStatus: 200,
-        contentType: 'text/html',
-        bytesRead: 900,
-        title: 'Acme School',
-        metaDescription: 'STEM programs',
-        lang: 'en',
-        h1Count: 1,
-        h2Count: 1,
-        h3Count: 0,
-        h1Headings: ['Acme School'],
-        h2Headings: ['Programs'],
-        h3Headings: [],
-        sampleLinks: ['/apply'],
-        textExcerpt:
-          'Acme School provides STEM education, robotics labs, and personalized mentoring for students across grades K through 12.',
-        wordCount: 18,
-        linkCount: 2,
-        internalLinkCount: 2,
-        externalLinkCount: 0,
-        imageCount: 1,
-        imagesMissingAlt: 0,
-        formCount: 1,
-        hasContactForm: true,
-        hasMailtoLink: false,
-        hasTelLink: false,
-        hasViewportMeta: true,
-        hasCanonicalLink: true,
-        hasStructuredData: false,
-        sufficientContent: true,
-        insufficientReason: null,
-        fetchError: null,
-      }),
+      dualPageSpeedClient: async () => sampleDualPageSpeed,
+      technicalSignalsCollector: async () => sampleTechnicalSignals,
+      websiteSnapshotFetcher: async () => makeSnapshot('https'),
+      browserRenderer: null,
       geminiAnalyzer: async () => ({
         status: 'COMPLETED',
         provider: 'gemini',
         model: 'gemini-flash-lite-latest',
-        source: 'GEMINI_PRIMARY_AUDIT',
+        source: 'GEMINI_GROUNDED_SUMMARY',
         disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
-        analyzedAt: '2026-12-14T06:00:00.000Z',
+        analyzedAt: '2026-12-17T06:00:00.000Z',
         summary: 'Well-structured academy website missing structured data.',
         businessContext: 'STEM school.',
         strengths: ['Valid HTTPS and contact form present.'],
         findings: [
           {
+            checkId: 'schema.presence',
             category: 'SEO',
             severity: 'LOW',
             title: 'Missing JSON-LD structured data',
@@ -421,6 +547,7 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
             recommendation: 'Add EducationalOrganization JSON-LD markup.',
           },
         ],
+        prioritizedActionPlan: [],
         outreachAngle: 'Add structured data to improve search visibility.',
         error: null,
       }),
@@ -429,7 +556,7 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
     // Corrupt cache entry must be evicted and recomputed live
     const recovered = await service.runSingleAudit(managerUser, leadId, false);
     expect(recovered.fromCache).toBe(false);
-    expect(redisFixture.manager.client.del).toHaveBeenCalledWith('audit:domain:acme-school.org');
+    expect(redisFixture.manager.client.del).toHaveBeenCalledWith('audit:v2:domain:acme-school.org');
 
     // When Redis goes down, engine MUST NOT falsely report fromCache: true
     redisFixture.setReady(false);
@@ -442,54 +569,23 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
     const redisFixture = createFakeTtlRedis(false);
     const { models } = createMockModels(5);
     const snapshotSpy = vi.fn(
-      async (_target: unknown, protocol: 'https' | 'http' = 'https'): Promise<WebsiteContentSnapshot> => ({
-        finalUrl: `${protocol}://acme-school.org/`,
-        httpStatus: 200,
-        contentType: 'text/html',
-        bytesRead: 900,
-        title: 'Acme School',
-        metaDescription: null,
-        lang: 'en',
-        h1Count: 1,
-        h2Count: 1,
-        h3Count: 0,
-        h1Headings: ['Acme School'],
-        h2Headings: ['Programs'],
-        h3Headings: [],
-        sampleLinks: ['/contact'],
-        textExcerpt:
-          'Acme School provides STEM education, robotics labs, and personalized mentoring for students across grades K through 12.',
-        wordCount: 18,
-        linkCount: 1,
-        internalLinkCount: 1,
-        externalLinkCount: 0,
-        imageCount: 0,
-        imagesMissingAlt: 0,
-        formCount: 0,
-        hasContactForm: false,
-        hasMailtoLink: false,
-        hasTelLink: false,
-        hasViewportMeta: true,
-        hasCanonicalLink: false,
-        hasStructuredData: false,
-        sufficientContent: true,
-        insufficientReason: null,
-        fetchError: null,
-      }),
+      async (_target: unknown, protocol: 'https' | 'http' = 'https'): Promise<WebsiteContentSnapshot> =>
+        makeSnapshot(protocol),
     );
 
     const mockGemini = async () => ({
       status: 'COMPLETED' as const,
       provider: 'gemini' as const,
       model: 'gemini-flash-lite-latest',
-      source: 'GEMINI_PRIMARY_AUDIT' as const,
+      source: 'GEMINI_GROUNDED_SUMMARY' as const,
       disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
-      analyzedAt: '2026-12-14T06:00:00.000Z',
-      summary: 'Website lacks valid HTTPS certificate and contact form.',
+      analyzedAt: '2026-12-17T06:00:00.000Z',
+      summary: 'Website audited across technical and on-page signals.',
       businessContext: 'K-12 academy.',
       strengths: ['Clear H1 headline.'],
       findings: [
         {
+          checkId: 'sec.ssl_valid',
           category: 'TRUST_SECURITY' as const,
           severity: 'HIGH' as const,
           title: 'Invalid SSL certificate',
@@ -498,7 +594,8 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
           recommendation: 'Provision a valid TLS certificate for acme-school.org.',
         },
       ],
-      outreachAngle: 'Fix broken SSL certificate to stop losing prospective families.',
+      prioritizedActionPlan: [],
+      outreachAngle: 'Fix broken SSL certificate to protect visitor trust.',
       error: null,
     });
 
@@ -521,7 +618,11 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         redirectChain: [],
         httpError: null,
       }),
+      dualPageSpeedClient: async () =>
+        createUnavailableDualPageSpeedReport('https://acme-school.org', 'Unavailable', false),
+      technicalSignalsCollector: async () => sampleTechnicalSignals,
       websiteSnapshotFetcher: snapshotSpy,
+      browserRenderer: null,
       geminiAnalyzer: mockGemini,
     });
 
@@ -548,17 +649,22 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         redirectChain: [],
         httpError: null,
       }),
+      dualPageSpeedClient: async () => sampleDualPageSpeed,
+      technicalSignalsCollector: async () => sampleTechnicalSignals,
       websiteSnapshotFetcher: snapshotSpy,
+      browserRenderer: null,
       geminiAnalyzer: mockGemini,
     });
 
     const validSslResult = await validSslService.runSingleAudit(managerUser, leadId, true);
     expect(snapshotSpy).toHaveBeenLastCalledWith(expect.anything(), 'https');
     expect(validSslResult.report.sslValid).toBe(true);
+    // Valid SSL + strong PageSpeed must score strictly higher than broken SSL
+    expect(validSslResult.opportunityScore).toBeGreaterThan(invalidSslResult.opportunityScore);
   });
 
-  it('refunds credits honestly when website content is insufficient or Gemini fails without fabricating scores', async () => {
-    const redisFixture = createFakeTtlRedis(false);
+  it('refunds credits and never caches failed extractions, while succeeding cleanly when Gemini fails', async () => {
+    const redisFixture = createFakeTtlRedis(true);
     const { models, getCredits } = createMockModels(5);
 
     const insufficientService = createAuditEngineService({
@@ -580,6 +686,9 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         redirectChain: [],
         httpError: null,
       }),
+      dualPageSpeedClient: async () =>
+        createUnavailableDualPageSpeedReport('https://acme-school.org', 'Unavailable', false),
+      technicalSignalsCollector: async () => sampleTechnicalSignals,
       websiteSnapshotFetcher: async () => ({
         finalUrl: 'https://acme-school.org/',
         httpStatus: 200,
@@ -613,6 +722,7 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         insufficientReason: 'Extracted visible text is below minimum threshold',
         fetchError: null,
       }),
+      browserRenderer: null,
       geminiAnalyzer: async () => {
         throw new Error('Gemini should not be called when content is insufficient');
       },
@@ -625,7 +735,10 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
       code: 'INSUFFICIENT_WEBSITE_CONTENT',
     } satisfies Partial<ApiError>);
     expect(getCredits()).toBe(5);
+    // Failed extraction must NEVER be cached in Redis
+    expect(redisFixture.store.size).toBe(0);
 
+    // Phase 5 requirement: If Gemini fails, the measured SEO audit MUST STILL SUCCEED!
     const failingGeminiService = createAuditEngineService({
       models,
       redis: redisFixture.manager,
@@ -634,10 +747,10 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
       dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       domainProbe: async () => ({
         sslValid: true,
-        sslExpiresAt: null,
-        sslDaysRemaining: null,
+        sslExpiresAt: '2027-06-01T00:00:00.000Z',
+        sslDaysRemaining: 180,
         sslProtocol: 'TLSv1.3',
-        sslIssuer: null,
+        sslIssuer: "Let's Encrypt",
         sslError: null,
         httpStatus: 200,
         responseTimeMs: 350,
@@ -645,63 +758,36 @@ describe('AuditEngine Redis 24h cache behavior (key format, TTL, expiration, cor
         redirectChain: [],
         httpError: null,
       }),
-      websiteSnapshotFetcher: async () => ({
-        finalUrl: 'https://acme-school.org/',
-        httpStatus: 200,
-        contentType: 'text/html',
-        bytesRead: 1200,
-        title: 'Acme School',
-        metaDescription: 'STEM school',
-        lang: 'en',
-        h1Count: 1,
-        h2Count: 1,
-        h3Count: 0,
-        h1Headings: ['Acme School'],
-        h2Headings: ['Admissions'],
-        h3Headings: [],
-        sampleLinks: ['/contact'],
-        textExcerpt:
-          'Acme School offers hands-on STEM education, robotics labs, and personalized mentoring for students across grades K through 12.',
-        wordCount: 20,
-        linkCount: 1,
-        internalLinkCount: 1,
-        externalLinkCount: 0,
-        imageCount: 1,
-        imagesMissingAlt: 0,
-        formCount: 1,
-        hasContactForm: true,
-        hasMailtoLink: false,
-        hasTelLink: false,
-        hasViewportMeta: true,
-        hasCanonicalLink: true,
-        hasStructuredData: false,
-        sufficientContent: true,
-        insufficientReason: null,
-        fetchError: null,
-      }),
+      dualPageSpeedClient: async () => sampleDualPageSpeed,
+      technicalSignalsCollector: async () => sampleTechnicalSignals,
+      websiteSnapshotFetcher: async () => makeSnapshot('https'),
+      browserRenderer: null,
       geminiAnalyzer: async () => ({
         status: 'FAILED',
         provider: 'gemini',
         model: 'gemini-flash-lite-latest',
-        source: 'GEMINI_PRIMARY_AUDIT',
+        source: 'GEMINI_GROUNDED_SUMMARY',
         disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
         analyzedAt: null,
         summary: null,
         businessContext: null,
         strengths: [],
         findings: [],
+        prioritizedActionPlan: [],
         outreachAngle: null,
         error: 'Gemini API HTTP 503: UNAVAILABLE',
       }),
     });
 
-    await expect(
-      failingGeminiService.runSingleAudit(managerUser, leadId, true),
-    ).rejects.toMatchObject({
-      statusCode: 502,
-      code: 'UPSTREAM_GEMINI_ERROR',
-    } satisfies Partial<ApiError>);
-    expect(getCredits()).toBe(5);
+    const resilientResult = await failingGeminiService.runSingleAudit(managerUser, leadId, true);
+    expect(resilientResult.status).toBe('AUDITED');
+    expect(resilientResult.opportunityScore).toBeGreaterThan(50);
+    expect(getCredits()).toBe(4);
+    const raw = resilientResult.report.rawPayload as Record<string, unknown>;
+    const ai = raw.aiAnalysis as Record<string, unknown>;
+    expect(ai.status).toBe('FAILED');
+    expect(raw.seoAudit).toBeTruthy();
+    // Transient AI failure is not cached in Redis so future runs can obtain AI synthesis
+    expect(redisFixture.store.size).toBe(0);
   });
 });
-

@@ -522,6 +522,8 @@ export async function enhanceSnapshotWithBrowserFallback(
 
     return {
       ...renderedSnapshot,
+      staticWordCount: httpSnapshot.staticWordCount ?? httpSnapshot.wordCount,
+      renderedWordCount: renderedSnapshot.wordCount,
       extractionSource: 'BROWSER_RENDERED',
       extractionQuality: renderedSnapshot.truncated ? 'PARTIAL_HTML' : 'RENDERED_DOM',
       domInspectable: true,

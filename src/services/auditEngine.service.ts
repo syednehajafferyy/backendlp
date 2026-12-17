@@ -25,12 +25,20 @@ import {
 } from '../utils/domainProbe';
 import {
   analyzeWebsiteWithGemini,
+  createUnavailableGeminiAnalysis,
+  GEMINI_ANALYSIS_DISCLAIMER,
   type GeminiAuditAnalysis,
   type GeminiAuditInput,
 } from '../utils/geminiAudit';
 import { logger as defaultLogger } from '../utils/logger';
-import type { PageSpeedMetrics } from '../utils/pageSpeed';
-import { calculateGeminiOpportunityScore } from '../utils/scoring';
+import {
+  DEFAULT_DUAL_PAGESPEED_TIMEOUT_MS,
+  fetchDualStrategyPageSpeed,
+  type DualPageSpeedReport,
+  type PageSpeedMetrics,
+} from '../utils/pageSpeed';
+import { runAllSeoChecks } from '../utils/seoChecks';
+import { calculateSeoAuditReport, SEO_SCORING_VERSION } from '../utils/seoScoring';
 import {
   defaultDnsLookup,
   resolveAndValidateHost,
@@ -38,17 +46,24 @@ import {
   type ValidatedResolvedHost,
 } from '../utils/ssrf';
 import {
+  collectTechnicalCrawlSignals,
+  type TechnicalCrawlSignals,
+} from '../utils/technicalChecks';
+import {
   fetchWebsiteSnapshot,
   toWebsiteContentSummary,
+  type LinkCandidate,
   type WebsiteContentSnapshot,
 } from '../utils/websiteContent';
 import { assertLeadAccess } from './lead.service';
 
 export const AUDIT_CACHE_TTL_SECONDS = 86_400; // 24 hours
+export const AUDIT_CACHE_SCHEMA_VERSION = 'v2' as const;
 export const BULK_AUDIT_CONCURRENCY = 3;
+export const LIVE_GEMINI_TIMEOUT_MS = 9_500;
 
 export function buildAuditCacheKey(hostname: string): string {
-  return `audit:domain:${hostname.trim().toLowerCase()}`;
+  return `audit:${AUDIT_CACHE_SCHEMA_VERSION}:domain:${hostname.trim().toLowerCase()}`;
 }
 
 export interface AuditExecutionResult {
@@ -94,6 +109,14 @@ export interface AuditEngineDependencies {
     hostname: string,
     protocol?: 'https' | 'http',
   ) => Promise<PageSpeedMetrics>;
+  readonly dualPageSpeedClient?: (
+    hostnameOrUrl: string,
+    protocol?: 'https' | 'http',
+  ) => Promise<DualPageSpeedReport>;
+  readonly technicalSignalsCollector?: (params: {
+    readonly baseUrl: string;
+    readonly sampledLinkCandidates: ReadonlyArray<LinkCandidate>;
+  }) => Promise<TechnicalCrawlSignals>;
   readonly websiteSnapshotFetcher?: (
     target: ValidatedResolvedHost,
     protocol?: 'https' | 'http',
@@ -104,91 +127,34 @@ export interface AuditEngineDependencies {
   ) => Promise<GeminiAuditAnalysis>;
 }
 
-function serializeAiAnalysis(analysis: GeminiAuditAnalysis): Prisma.InputJsonObject {
-  return {
-    status: analysis.status,
-    provider: analysis.provider,
-    model: analysis.model,
-    source: analysis.source,
-    disclaimer: analysis.disclaimer,
-    analyzedAt: analysis.analyzedAt,
-    summary: analysis.summary,
-    businessContext: analysis.businessContext,
-    strengths: [...analysis.strengths],
-    findings: analysis.findings.map((finding) => ({
-      category: finding.category,
-      severity: finding.severity,
-      title: finding.title,
-      evidence: finding.evidence,
-      explanation: finding.explanation,
-      recommendation: finding.recommendation,
-    })),
-    outreachAngle: analysis.outreachAngle,
-    error: analysis.error,
-  };
-}
-
-function serializeContentSnapshot(
-  snapshot: CachedAuditPayload['contentSnapshot'],
-): Prisma.InputJsonObject {
-  const result: Record<string, Prisma.InputJsonValue | null> = {
-    finalUrl: snapshot.finalUrl,
-    httpStatus: snapshot.httpStatus,
-    contentType: snapshot.contentType,
-    bytesRead: snapshot.bytesRead,
-    title: snapshot.title,
-    metaDescription: snapshot.metaDescription,
-    lang: snapshot.lang,
-    h1Count: snapshot.h1Count,
-    h2Count: snapshot.h2Count,
-    h3Count: snapshot.h3Count,
-    wordCount: snapshot.wordCount,
-    linkCount: snapshot.linkCount,
-    internalLinkCount: snapshot.internalLinkCount,
-    externalLinkCount: snapshot.externalLinkCount,
-    imageCount: snapshot.imageCount,
-    imagesMissingAlt: snapshot.imagesMissingAlt,
-    formCount: snapshot.formCount,
-    hasContactForm: snapshot.hasContactForm,
-    hasMailtoLink: snapshot.hasMailtoLink,
-    hasTelLink: snapshot.hasTelLink,
-    hasViewportMeta: snapshot.hasViewportMeta,
-    hasCanonicalLink: snapshot.hasCanonicalLink,
-    hasStructuredData: snapshot.hasStructuredData,
-    sufficientContent: snapshot.sufficientContent,
-    insufficientReason: snapshot.insufficientReason,
-    fetchError: snapshot.fetchError,
-  };
-
-  if (snapshot.h4Count !== undefined) result.h4Count = snapshot.h4Count;
-  if (snapshot.h5Count !== undefined) result.h5Count = snapshot.h5Count;
-  if (snapshot.h6Count !== undefined) result.h6Count = snapshot.h6Count;
-  if (snapshot.charset !== undefined) result.charset = snapshot.charset;
-  if (snapshot.contentEncoding !== undefined) result.contentEncoding = snapshot.contentEncoding;
-  if (snapshot.decompressedBytes !== undefined) result.decompressedBytes = snapshot.decompressedBytes;
-  if (snapshot.truncated !== undefined) result.truncated = snapshot.truncated;
-  if (snapshot.decodedOk !== undefined) result.decodedOk = snapshot.decodedOk;
-  if (snapshot.htmlDetected !== undefined) result.htmlDetected = snapshot.htmlDetected;
-  if (snapshot.botBlocked !== undefined) result.botBlocked = snapshot.botBlocked;
-  if (snapshot.jsRenderedShell !== undefined) result.jsRenderedShell = snapshot.jsRenderedShell;
-  if (snapshot.domInspectable !== undefined) result.domInspectable = snapshot.domInspectable;
-  if (snapshot.extractionQuality !== undefined) result.extractionQuality = snapshot.extractionQuality;
-  if (snapshot.extractionSource !== undefined) result.extractionSource = snapshot.extractionSource;
-  if (snapshot.browserFallbackAttempted !== undefined) {
-    result.browserFallbackAttempted = snapshot.browserFallbackAttempted;
+/**
+ * Recursively converts structured audit objects to Prisma.InputJsonValue while
+ * dropping any `undefined` keys (which Prisma rejects inside InputJsonObject).
+ */
+function toPrismaJsonValue(value: unknown): Prisma.InputJsonValue | null {
+  if (value === null) return null;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
   }
-  if (snapshot.browserFallbackUsed !== undefined) {
-    result.browserFallbackUsed = snapshot.browserFallbackUsed;
+  if (Array.isArray(value)) {
+    const result: Array<Prisma.InputJsonValue | null> = [];
+    for (const item of value) {
+      if (item !== undefined) {
+        result.push(toPrismaJsonValue(item));
+      }
+    }
+    return result;
   }
-  if (snapshot.browserProvider !== undefined) result.browserProvider = snapshot.browserProvider;
-  if (snapshot.extractionWarnings !== undefined) {
-    result.extractionWarnings = [...snapshot.extractionWarnings];
+  if (typeof value === 'object') {
+    const out: Record<string, Prisma.InputJsonValue | null> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = toPrismaJsonValue(v);
+      }
+    }
+    return out;
   }
-  if (snapshot.uninspectableElements !== undefined) {
-    result.uninspectableElements = [...snapshot.uninspectableElements];
-  }
-
-  return result;
+  return String(value);
 }
 
 function toJsonPayload(
@@ -209,10 +175,15 @@ function toJsonPayload(
     finalUrl: payload.finalUrl,
     redirectChain: [...payload.redirectChain],
     httpError: payload.httpError,
+    responseHeaders: payload.responseHeaders ? toPrismaJsonValue(payload.responseHeaders) : null,
+    httpToHttpsRedirect: payload.httpToHttpsRedirect
+      ? toPrismaJsonValue(payload.httpToHttpsRedirect)
+      : null,
   };
 
   return {
     auditEngine: payload.auditEngine,
+    scoringVersion: payload.scoringVersion,
     lighthouseMetricsMeasured: payload.lighthouseMetricsMeasured,
     cacheKey: meta.cacheKey,
     fromCache: meta.fromCache,
@@ -224,10 +195,17 @@ function toJsonPayload(
     },
     tls: tlsPayload,
     http: httpPayload,
-    pageSpeed: null,
-    scoring: { ...payload.scoreBreakdown },
-    contentSnapshot: serializeContentSnapshot(payload.contentSnapshot),
-    aiAnalysis: serializeAiAnalysis(payload.aiAnalysis),
+    pageSpeed: payload.pageSpeed ? toPrismaJsonValue(payload.pageSpeed) : null,
+    technicalSignals: payload.technicalSignals ? toPrismaJsonValue(payload.technicalSignals) : null,
+    seoAudit: toPrismaJsonValue(payload.seoAudit),
+    scoring: {
+      mode: 'LEADSCOPE_V2_WEIGHTED',
+      scoringVersion: payload.scoringVersion,
+      score: payload.seoAudit.overallScore,
+      grade: payload.seoAudit.overallGrade,
+    },
+    contentSnapshot: toPrismaJsonValue(payload.contentSnapshot),
+    aiAnalysis: toPrismaJsonValue(payload.aiAnalysis),
   };
 }
 
@@ -239,7 +217,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
     deps.domainProbe ??
     ((target: ValidatedResolvedHost) =>
       probeDomainHealth(target, { dnsLookup }));
-  const geminiConfigured = Boolean(deps.geminiAnalyzer || env.GEMINI_API_KEY);
+
   const websiteSnapshotFetcher =
     deps.websiteSnapshotFetcher ??
     ((target: ValidatedResolvedHost, protocol: 'https' | 'http' = 'https') =>
@@ -247,6 +225,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
         protocol,
         dnsLookup,
       }));
+
   const browserRenderer: BrowserRenderFn | null =
     deps.browserRenderer !== undefined
       ? deps.browserRenderer
@@ -262,13 +241,43 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
             dnsLookup,
           })
         : null;
+
+  const dualPageSpeedClient =
+    deps.dualPageSpeedClient ??
+    ((hostnameOrUrl: string, protocol: 'https' | 'http' = 'https') =>
+      fetchDualStrategyPageSpeed(hostnameOrUrl, {
+        apiKey: env.PAGESPEED_API_KEY,
+        protocol,
+        timeoutMs: DEFAULT_DUAL_PAGESPEED_TIMEOUT_MS,
+        maxRetries: 0,
+      }));
+
+  const technicalSignalsCollector =
+    deps.technicalSignalsCollector ??
+    ((params: {
+      readonly baseUrl: string;
+      readonly sampledLinkCandidates: ReadonlyArray<LinkCandidate>;
+    }) =>
+      collectTechnicalCrawlSignals({
+        baseUrl: params.baseUrl,
+        sampledLinkCandidates: params.sampledLinkCandidates,
+        dnsLookup,
+      }));
+
   const geminiAnalyzer =
     deps.geminiAnalyzer ??
-    ((input: GeminiAuditInput) =>
-      analyzeWebsiteWithGemini(input, {
+    ((input: GeminiAuditInput) => {
+      if (!env.GEMINI_API_KEY) {
+        return Promise.resolve(createUnavailableGeminiAnalysis());
+      }
+      return analyzeWebsiteWithGemini(input, {
         apiKey: env.GEMINI_API_KEY,
         model: env.GEMINI_MODEL,
-      }));
+        timeoutMs: LIVE_GEMINI_TIMEOUT_MS,
+        maxRetries: 0,
+        logger: log,
+      });
+    });
 
   // Single-flight coalescing map prevents duplicate external calls & double credit charges
   // when concurrent requests hit the exact same workspace + domain simultaneously.
@@ -293,7 +302,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
       if (!validated.success) {
         log.warn(
           { cacheKey },
-          'Corrupted audit cache payload detected in Redis; deleting key and recomputing',
+          'Corrupted or incompatible audit cache payload detected in Redis; deleting key and recomputing',
         );
         await redis.client.del(cacheKey).catch(() => undefined);
         return null;
@@ -363,21 +372,30 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
     }
 
     try {
-      if (!geminiConfigured) {
-        throw ApiError.badGateway(
-          'GEMINI_API_KEY is not configured; cannot execute Gemini website audit.',
-          'GEMINI_NOT_CONFIGURED',
+      // 1. Kick off TLS/HTTP domain probe AND dual-strategy PageSpeed Insights in parallel
+      //    so PageSpeed (typically 12–16s) runs concurrently with extraction + browser rendering.
+      const pageSpeedPromise: Promise<DualPageSpeedReport | null> = dualPageSpeedClient(
+        params.validatedHost.hostname,
+        'https',
+      ).catch((psErr: unknown) => {
+        log.warn(
+          {
+            hostname: params.validatedHost.hostname,
+            error: psErr instanceof Error ? psErr.message : String(psErr),
+          },
+          'Dual PageSpeed Insights fetch threw unexpectedly; continuing audit without PageSpeed metrics',
         );
-      }
+        return null;
+      });
 
-      // 1. Independently measure TLS/SSL certificate validity and HTTP reachability/latency
       const probeResult = await domainProbe(params.validatedHost);
       const targetProtocol: 'https' | 'http' = probeResult.sslValid ? 'https' : 'http';
 
-      // 2. Stage 1 HTTP extraction + Stage 2 browser-rendering fallback for JS-rendered/under-rendered pages
+      // 2. Stage 1 HTTP extraction + Stage 2 browser-rendering fallback for JS-rendered pages
       const httpSnapshot = await websiteSnapshotFetcher(params.validatedHost, targetProtocol);
       const snapshot = await enhanceSnapshotWithBrowserFallback(httpSnapshot, browserRenderer);
 
+      // Failed or unusable extractions abort, refund credit, and are NEVER cached in Redis
       if (!snapshot.sufficientContent) {
         if (snapshot.fetchError || snapshot.httpStatus === null) {
           throw ApiError.badGateway(
@@ -388,46 +406,110 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
         }
         throw ApiError.unprocessable(
           snapshot.insufficientReason ??
-            'Insufficient real website content extracted to run a grounded Gemini AI audit.',
+            'Insufficient real website content extracted to run a reliable SEO audit.',
           undefined,
           'INSUFFICIENT_WEBSITE_CONTENT',
         );
       }
 
-      // 3. Primary Gemini AI audit strictly grounded in extracted website data + measured SSL/HTTP
-      const aiAnalysis = await geminiAnalyzer({
+      // 3. Collect technical crawl signals (robots.txt, sitemap.xml, bounded sampled links)
+      //    in parallel with the already-running PageSpeed Insights call.
+      const effectiveBaseUrl = snapshot.finalUrl || probeResult.finalUrl;
+      const technicalSignalsPromise: Promise<TechnicalCrawlSignals | null> =
+        technicalSignalsCollector({
+          baseUrl: effectiveBaseUrl,
+          sampledLinkCandidates: snapshot.sampledLinkCandidates ?? [],
+        }).catch((crawlErr: unknown) => {
+          log.warn(
+            {
+              hostname: params.validatedHost.hostname,
+              error: crawlErr instanceof Error ? crawlErr.message : String(crawlErr),
+            },
+            'Technical crawl signals collection failed; continuing with NOT_TESTED crawl checks',
+          );
+          return null;
+        });
+
+      const [technicalSignals, pageSpeed] = await Promise.all([
+        technicalSignalsPromise,
+        pageSpeedPromise,
+      ]);
+
+      // 4. Execute all 10 deterministic SEO check categories & transparent v2.0.0 scoring engine
+      const checks = runAllSeoChecks({
         hostname: params.validatedHost.hostname,
         probe: probeResult,
         snapshot,
+        technicalSignals,
+        pageSpeed,
       });
 
-      if (aiAnalysis.status !== 'COMPLETED') {
-        const errorCode =
-          aiAnalysis.status === 'UNAVAILABLE'
-            ? 'GEMINI_NOT_CONFIGURED'
-            : 'UPSTREAM_GEMINI_ERROR';
-        throw ApiError.badGateway(
-          aiAnalysis.error ?? 'Gemini website audit failed to produce valid grounded findings.',
-          errorCode,
+      const primaryPageSpeed =
+        pageSpeed?.mobile.status === 'COMPLETED'
+          ? pageSpeed.mobile
+          : pageSpeed?.desktop.status === 'COMPLETED'
+            ? pageSpeed.desktop
+            : null;
+      const lighthouseMetricsMeasured = Boolean(
+        primaryPageSpeed &&
+          (primaryPageSpeed.scores.performance !== null ||
+            primaryPageSpeed.scores.seo !== null),
+      );
+
+      const seoAudit = calculateSeoAuditReport(checks, {
+        domInspectable: snapshot.domInspectable !== false,
+        pageSpeedAvailable: primaryPageSpeed !== null,
+        extractionWarnings: snapshot.extractionWarnings,
+      });
+
+      // 5. Grounded Gemini AI executive synthesis & action plan (NON-FATAL).
+      //    Gemini NEVER modifies scores; if Gemini fails or is unavailable, the verified
+      //    measured SEO audit STILL succeeds and remains completely usable.
+      let aiAnalysis: GeminiAuditAnalysis;
+      try {
+        aiAnalysis = await geminiAnalyzer({
+          hostname: params.validatedHost.hostname,
+          probe: probeResult,
+          snapshot,
+          seoAudit,
+          pageSpeed,
+          technicalSignals,
+        });
+      } catch (aiErr: unknown) {
+        log.warn(
+          {
+            hostname: params.validatedHost.hostname,
+            error: aiErr instanceof Error ? aiErr.message : String(aiErr),
+          },
+          'Gemini executive synthesis failed; persisting verified measured SEO audit without AI summary',
         );
+        aiAnalysis = {
+          status: 'FAILED',
+          provider: 'gemini',
+          model: env.GEMINI_MODEL ?? null,
+          source: 'GEMINI_GROUNDED_SUMMARY',
+          disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
+          analyzedAt: null,
+          summary: null,
+          businessContext: null,
+          strengths: [],
+          findings: [],
+          prioritizedActionPlan: [],
+          outreachAngle: null,
+          error:
+            aiErr instanceof Error
+              ? aiErr.message.slice(0, 220)
+              : 'Gemini AI summary failed unexpectedly',
+        };
       }
 
-      // 4. Deterministic opportunity score from independently measured SSL/HTTP + Gemini finding severities
-      const scoreBreakdown = calculateGeminiOpportunityScore({
-        sslValid: probeResult.sslValid,
-        httpStatus: probeResult.httpStatus,
-        responseTimeMs: probeResult.responseTimeMs,
-        findingSeverities: aiAnalysis.findings.map((finding) => finding.severity),
-      });
-
       const payload: CachedAuditPayload = {
-        auditEngine: 'GEMINI',
-        lighthouseMetricsMeasured: false,
+        auditEngine: 'LEADSCOPE_V2',
+        scoringVersion: SEO_SCORING_VERSION,
+        lighthouseMetricsMeasured,
         hostname: params.validatedHost.hostname,
-        // Legacy non-nullable DB columns retained as 0 sentinel; rawPayload explicitly sets
-        // lighthouseMetricsMeasured: false and pageSpeed: null so no fake Lighthouse score is shown.
-        performanceScore: 0,
-        seoScore: 0,
+        performanceScore: primaryPageSpeed?.scores.performance ?? 0,
+        seoScore: primaryPageSpeed?.scores.seo ?? 0,
         sslValid: probeResult.sslValid,
         sslExpiresAt: probeResult.sslExpiresAt,
         sslDaysRemaining: probeResult.sslDaysRemaining,
@@ -439,14 +521,22 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
         finalUrl: probeResult.finalUrl,
         redirectChain: [...probeResult.redirectChain],
         httpError: probeResult.httpError,
-        opportunityScore: scoreBreakdown.score,
-        scoreBreakdown,
+        responseHeaders: probeResult.responseHeaders ?? null,
+        httpToHttpsRedirect: probeResult.httpToHttpsRedirect ?? null,
+        opportunityScore: seoAudit.overallScore,
+        seoAudit,
+        pageSpeed,
+        technicalSignals,
         contentSnapshot: toWebsiteContentSummary(snapshot),
         aiAnalysis,
         auditedAt: new Date().toISOString(),
       };
 
-      await tryWriteCache(params.cacheKey, payload);
+      // Cache successful audits in Redis under versioned v2 key.
+      // Avoid caching transient AI failures so subsequent runs can enrich cleanly if desired.
+      if (aiAnalysis.status !== 'FAILED') {
+        await tryWriteCache(params.cacheKey, payload);
+      }
 
       return {
         payload,
@@ -499,7 +589,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
     const validatedHost = await resolveAndValidateHost(accessibleLead.domain, dnsLookup);
     const cacheKey = buildAuditCacheKey(validatedHost.hostname);
 
-    // 4. 24-hour Redis cache check (skipped on forceRefresh=true)
+    // 4. 24-hour versioned Redis cache check (skipped on forceRefresh=true)
     if (!forceRefresh) {
       const cached = await tryReadCache(cacheKey);
       if (cached) {
@@ -681,4 +771,3 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
 }
 
 export type AuditEngineService = ReturnType<typeof createAuditEngineService>;
-

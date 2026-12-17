@@ -34,6 +34,43 @@ export type ExtractionQualityStatus =
 
 export type ExtractionSource = 'HTTP_STATIC' | 'BROWSER_RENDERED';
 
+export interface OpenGraphMetadata {
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly image: string | null;
+  readonly url: string | null;
+  readonly type: string | null;
+}
+
+export interface TwitterCardMetadata {
+  readonly card: string | null;
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly image: string | null;
+}
+
+export interface StructuredDataSummary {
+  readonly hasJsonLd: boolean;
+  readonly hasMicrodata: boolean;
+  readonly hasRdfa: boolean;
+  readonly jsonLdBlockCount: number;
+  readonly validJsonLdCount: number;
+  readonly invalidJsonLdCount: number;
+  readonly jsonLdErrors: ReadonlyArray<string>;
+  readonly schemaTypes: ReadonlyArray<string>;
+}
+
+export interface ContentReadabilitySignals {
+  readonly sentenceCount: number;
+  readonly avgWordsPerSentence: number | null;
+  readonly fleschReadingEase: number | null;
+}
+
+export interface LinkCandidate {
+  readonly url: string;
+  readonly linkType: 'internal' | 'external';
+}
+
 export interface WebsiteContentSummary {
   readonly finalUrl: string;
   readonly httpStatus: number | null;
@@ -49,18 +86,43 @@ export interface WebsiteContentSummary {
   readonly h5Count?: number;
   readonly h6Count?: number;
   readonly wordCount: number;
+  readonly staticWordCount?: number;
+  readonly renderedWordCount?: number | null;
+  readonly mainContentWordCount?: number | null;
   readonly linkCount: number;
   readonly internalLinkCount: number;
   readonly externalLinkCount: number;
+  readonly nofollowLinkCount?: number;
+  readonly sponsoredLinkCount?: number;
+  readonly ugcLinkCount?: number;
+  readonly emptyOrInvalidLinkCount?: number;
   readonly imageCount: number;
   readonly imagesMissingAlt: number;
+  readonly imagesEmptyAlt?: number;
+  readonly imagesDescriptiveAlt?: number;
+  readonly imagesWithDimensions?: number;
+  readonly modernImageFormatCount?: number;
+  readonly legacyImageFormatCount?: number;
   readonly formCount: number;
   readonly hasContactForm: boolean;
   readonly hasMailtoLink: boolean;
   readonly hasTelLink: boolean;
   readonly hasViewportMeta: boolean;
+  readonly viewportContent?: string | null;
+  readonly viewportBlocksZoom?: boolean;
   readonly hasCanonicalLink: boolean;
+  readonly canonicalUrl?: string | null;
+  readonly metaRobots?: string | null;
+  readonly isNoindex?: boolean;
+  readonly isNofollow?: boolean;
   readonly hasStructuredData: boolean;
+  readonly structuredData?: StructuredDataSummary;
+  readonly openGraph?: OpenGraphMetadata;
+  readonly twitterCard?: TwitterCardMetadata;
+  readonly duplicateHeadings?: ReadonlyArray<string>;
+  readonly headingHierarchyIssues?: ReadonlyArray<string>;
+  readonly duplicateParagraphCount?: number;
+  readonly readability?: ContentReadabilitySignals;
   readonly sufficientContent: boolean;
   readonly insufficientReason: string | null;
   readonly fetchError: string | null;
@@ -80,6 +142,7 @@ export interface WebsiteContentSummary {
   readonly browserProvider?: string | null;
   readonly extractionWarnings?: ReadonlyArray<string>;
   readonly uninspectableElements?: ReadonlyArray<string>;
+  readonly extractedAt?: string;
 }
 
 export interface WebsiteContentSnapshot extends WebsiteContentSummary {
@@ -90,6 +153,7 @@ export interface WebsiteContentSnapshot extends WebsiteContentSummary {
   readonly h5Headings?: ReadonlyArray<string>;
   readonly h6Headings?: ReadonlyArray<string>;
   readonly sampleLinks: ReadonlyArray<string>;
+  readonly sampledLinkCandidates?: ReadonlyArray<LinkCandidate>;
   readonly textExcerpt: string;
   readonly scriptCount?: number;
   readonly externalScriptCount?: number;
@@ -764,15 +828,173 @@ export function extractWebsiteContentSignals(params: {
   // Parse using spec-compliant WHATWG HTML5 parser (cheerio/parse5)
   const $ = cheerio.load(html);
 
-  // Script telemetry (excluding non-executable JSON/LD data blocks)
+function estimateSyllables(word: string): number {
+  const cleaned = word.toLowerCase().replace(/[^a-z]/g, '');
+  if (cleaned.length <= 3) return 1;
+  const trimmed = cleaned.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, '').replace(/^y/, '');
+  const groups = trimmed.match(/[aeiouy]{1,2}/g);
+  return Math.max(1, groups ? groups.length : 1);
+}
+
+function computeReadabilitySignals(
+  visibleText: string,
+  words: ReadonlyArray<string>,
+): ContentReadabilitySignals {
+  const sentences = visibleText
+    .split(/[.!?]+(?:\s+|$)/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+  const sentenceCount = Math.max(words.length > 0 ? 1 : 0, sentences.length);
+  if (words.length < 30 || sentenceCount === 0) {
+    return {
+      sentenceCount,
+      avgWordsPerSentence: sentenceCount > 0 ? Number((words.length / sentenceCount).toFixed(1)) : null,
+      fleschReadingEase: null,
+    };
+  }
+
+  let totalSyllables = 0;
+  for (const w of words) {
+    totalSyllables += estimateSyllables(w);
+  }
+  const avgWordsPerSentence = words.length / sentenceCount;
+  const avgSyllablesPerWord = totalSyllables / words.length;
+  const rawFlesch = 206.835 - 1.015 * avgWordsPerSentence - 84.6 * avgSyllablesPerWord;
+  const fleschReadingEase = Math.max(0, Math.min(100, Math.round(rawFlesch)));
+
+  return {
+    sentenceCount,
+    avgWordsPerSentence: Number(avgWordsPerSentence.toFixed(1)),
+    fleschReadingEase,
+  };
+}
+
+function collectJsonLdSchemaTypes(node: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 6 || node === null || node === undefined) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectJsonLdSchemaTypes(item, out, depth + 1);
+    }
+    return;
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    const rawType = rec['@type'];
+    if (typeof rawType === 'string' && rawType.trim().length > 0) {
+      out.add(rawType.trim().slice(0, 80));
+    } else if (Array.isArray(rawType)) {
+      for (const entry of rawType) {
+        if (typeof entry === 'string' && entry.trim().length > 0) {
+          out.add(entry.trim().slice(0, 80));
+        }
+      }
+    }
+    if (Array.isArray(rec['@graph'])) {
+      collectJsonLdSchemaTypes(rec['@graph'], out, depth + 1);
+    }
+  }
+}
+
+function classifyImageFormat(urlCandidate: string): 'modern' | 'legacy' | 'other' {
+  const clean = urlCandidate.split('?')[0]?.split('#')[0]?.trim().toLowerCase() ?? '';
+  if (clean.endsWith('.webp') || clean.endsWith('.avif')) {
+    return 'modern';
+  }
+  if (
+    clean.endsWith('.jpg') ||
+    clean.endsWith('.jpeg') ||
+    clean.endsWith('.png') ||
+    clean.endsWith('.gif') ||
+    clean.endsWith('.bmp')
+  ) {
+    return 'legacy';
+  }
+  return 'other';
+}
+
+function extractHeadingHierarchyAndDuplicates(
+  $clean: cheerio.CheerioAPI,
+): {
+  readonly duplicateHeadings: string[];
+  readonly headingHierarchyIssues: string[];
+} {
+  const seenHeadingText = new Map<string, { readonly raw: string; count: number }>();
+  const levelsInOrder: number[] = [];
+
+  $clean('h1, h2, h3, h4, h5, h6').each((_idx, el) => {
+    const tagName = (el.tagName ?? '').toLowerCase();
+    const level = Number.parseInt(tagName.slice(1), 10);
+    if (Number.isFinite(level) && level >= 1 && level <= 6) {
+      levelsInOrder.push(level);
+    }
+    const text = normalizeWhitespace($clean(el).text());
+    if (text.length >= 3) {
+      const key = text.toLowerCase();
+      const prev = seenHeadingText.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        seenHeadingText.set(key, { raw: text.slice(0, 120), count: 1 });
+      }
+    }
+  });
+
+  const duplicateHeadings: string[] = [];
+  for (const entry of seenHeadingText.values()) {
+    if (entry.count > 1 && duplicateHeadings.length < 10) {
+      duplicateHeadings.push(`${entry.raw} (x${entry.count})`);
+    }
+  }
+
+  const hierarchyIssues: string[] = [];
+  let prevLevel = 0;
+  for (const level of levelsInOrder) {
+    if (prevLevel > 0 && level > prevLevel + 1) {
+      const issue = `Heading level jumped from H${prevLevel} directly to H${level}`;
+      if (!hierarchyIssues.includes(issue) && hierarchyIssues.length < 6) {
+        hierarchyIssues.push(issue);
+      }
+    }
+    prevLevel = level;
+  }
+
+  return { duplicateHeadings, headingHierarchyIssues: hierarchyIssues };
+}
+
+  // Script & JSON-LD structured data telemetry
   let scriptCount = 0;
   let externalScriptCount = 0;
   let moduleScriptCount = 0;
-  let hasStructuredData = false;
+  let jsonLdBlockCount = 0;
+  let validJsonLdCount = 0;
+  let invalidJsonLdCount = 0;
+  const jsonLdErrors: string[] = [];
+  const schemaTypeSet = new Set<string>();
+
   $('script').each((_idx, el) => {
     const typeAttr = ($(el).attr('type') ?? '').trim().toLowerCase();
     if (typeAttr === 'application/ld+json') {
-      hasStructuredData = true;
+      jsonLdBlockCount += 1;
+      const rawJsonText = ($(el).html() ?? '').trim();
+      if (rawJsonText.length === 0) {
+        invalidJsonLdCount += 1;
+        if (jsonLdErrors.length < 4) {
+          jsonLdErrors.push('Empty JSON-LD script block');
+        }
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(rawJsonText);
+        validJsonLdCount += 1;
+        collectJsonLdSchemaTypes(parsed, schemaTypeSet);
+      } catch (err: unknown) {
+        invalidJsonLdCount += 1;
+        if (jsonLdErrors.length < 4) {
+          jsonLdErrors.push(
+            err instanceof Error ? `Invalid JSON-LD syntax: ${err.message.slice(0, 120)}` : 'Invalid JSON-LD JSON',
+          );
+        }
+      }
       return;
     }
     if (
@@ -792,6 +1014,41 @@ export function extractWebsiteContentSignals(params: {
     }
   });
 
+  // Microdata & RDFa detection
+  const microdataNodes = $('[itemscope][itemtype]');
+  const hasMicrodata = microdataNodes.length > 0;
+  microdataNodes.each((_idx, el) => {
+    const itemType = ($(el).attr('itemtype') ?? '').trim();
+    if (itemType) {
+      const shortName = itemType.split('/').pop()?.trim() || itemType;
+      schemaTypeSet.add(shortName.slice(0, 80));
+    }
+  });
+  const rdfaNodes = $('[typeof][vocab], [typeof][prefix]');
+  const hasRdfa = rdfaNodes.length > 0;
+  rdfaNodes.each((_idx, el) => {
+    const typeofVal = ($(el).attr('typeof') ?? '').trim();
+    if (typeofVal) {
+      for (const token of typeofVal.split(/\s+/)) {
+        if (token.trim().length > 0) {
+          schemaTypeSet.add(token.trim().slice(0, 80));
+        }
+      }
+    }
+  });
+
+  const hasStructuredData = jsonLdBlockCount > 0 || hasMicrodata || hasRdfa;
+  const structuredData: StructuredDataSummary = {
+    hasJsonLd: jsonLdBlockCount > 0,
+    hasMicrodata,
+    hasRdfa,
+    jsonLdBlockCount,
+    validJsonLdCount,
+    invalidJsonLdCount,
+    jsonLdErrors,
+    schemaTypes: Array.from(schemaTypeSet).slice(0, 15),
+  };
+
   // Document-level <head> metadata (never confuse <svg><title> with document <title>)
   const headTitleRaw = normalizeWhitespace($('head > title').first().text());
   const nonSvgTitleRaw =
@@ -807,18 +1064,76 @@ export function extractWebsiteContentSignals(params: {
 
   let metaDescription: string | null = null;
   let hasViewportMeta = false;
+  let viewportContent: string | null = null;
+  let metaRobots: string | null = null;
+  let ogTitle: string | null = null;
+  let ogDescription: string | null = null;
+  let ogImage: string | null = null;
+  let ogUrl: string | null = null;
+  let ogType: string | null = null;
+  let twitterCardType: string | null = null;
+  let twitterTitle: string | null = null;
+  let twitterDescription: string | null = null;
+  let twitterImage: string | null = null;
+
   $('meta').each((_idx, el) => {
     const nameAttr = ($(el).attr('name') ?? $(el).attr('property') ?? '').trim().toLowerCase();
     const contentAttr = normalizeWhitespace($(el).attr('content') ?? '');
-    if (nameAttr === 'description' && contentAttr.length > 0 && metaDescription === null) {
+    if (!contentAttr) return;
+
+    if (nameAttr === 'description' && metaDescription === null) {
       metaDescription = contentAttr.slice(0, 500);
-    }
-    if (nameAttr === 'viewport' && contentAttr.length > 0) {
+    } else if (nameAttr === 'viewport') {
       hasViewportMeta = true;
+      viewportContent = contentAttr.slice(0, 200);
+    } else if (nameAttr === 'robots' && metaRobots === null) {
+      metaRobots = contentAttr.slice(0, 200);
+    } else if (nameAttr === 'og:title' && ogTitle === null) {
+      ogTitle = contentAttr.slice(0, 300);
+    } else if (nameAttr === 'og:description' && ogDescription === null) {
+      ogDescription = contentAttr.slice(0, 500);
+    } else if ((nameAttr === 'og:image' || nameAttr === 'og:image:secure_url') && ogImage === null) {
+      ogImage = contentAttr.slice(0, 500);
+    } else if (nameAttr === 'og:url' && ogUrl === null) {
+      ogUrl = contentAttr.slice(0, 500);
+    } else if (nameAttr === 'og:type' && ogType === null) {
+      ogType = contentAttr.slice(0, 100);
+    } else if (nameAttr === 'twitter:card' && twitterCardType === null) {
+      twitterCardType = contentAttr.slice(0, 100);
+    } else if (nameAttr === 'twitter:title' && twitterTitle === null) {
+      twitterTitle = contentAttr.slice(0, 300);
+    } else if (nameAttr === 'twitter:description' && twitterDescription === null) {
+      twitterDescription = contentAttr.slice(0, 500);
+    } else if (nameAttr === 'twitter:image' && twitterImage === null) {
+      twitterImage = contentAttr.slice(0, 500);
     }
   });
 
+  const viewportBlocksZoom = viewportContent
+    ? /\buser-scalable\s*=\s*(?:no|0)\b|\bmaximum-scale\s*=\s*1(?:\.0+)?(?:\b|,|\s|$)/i.test(
+        viewportContent,
+      )
+    : false;
+  const robotsLower = (metaRobots ?? '').toLowerCase();
+  const isNoindex = /\bnoindex\b|\bnone\b/.test(robotsLower);
+  const isNofollow = /\bnofollow\b|\bnone\b/.test(robotsLower);
+
+  const openGraph: OpenGraphMetadata = {
+    title: ogTitle,
+    description: ogDescription,
+    image: ogImage,
+    url: ogUrl,
+    type: ogType,
+  };
+  const twitterCard: TwitterCardMetadata = {
+    card: twitterCardType,
+    title: twitterTitle,
+    description: twitterDescription,
+    image: twitterImage,
+  };
+
   let hasCanonicalLink = false;
+  let canonicalUrl: string | null = null;
   $('link[rel]').each((_idx, el) => {
     const relTokens = ($(el).attr('rel') ?? '')
       .toLowerCase()
@@ -826,6 +1141,10 @@ export function extractWebsiteContentSignals(params: {
       .filter(Boolean);
     if (relTokens.includes('canonical')) {
       hasCanonicalLink = true;
+      const hrefVal = ($(el).attr('href') ?? '').trim();
+      if (hrefVal.length > 0 && canonicalUrl === null) {
+        canonicalUrl = hrefVal.slice(0, 500);
+      }
     }
   });
 
@@ -879,20 +1198,40 @@ export function extractWebsiteContentSignals(params: {
   const h4 = extractHeadingGroup('h4', 8);
   const h5 = extractHeadingGroup('h5', 6);
   const h6 = extractHeadingGroup('h6', 6);
+  const { duplicateHeadings, headingHierarchyIssues } =
+    extractHeadingHierarchyAndDuplicates($clean);
 
   // Links (using real DOM + URL resolution against effectiveBaseUrl)
   let linkCount = 0;
   let internalLinkCount = 0;
   let externalLinkCount = 0;
+  let nofollowLinkCount = 0;
+  let sponsoredLinkCount = 0;
+  let ugcLinkCount = 0;
+  let emptyOrInvalidLinkCount = 0;
   let hasMailtoLink = false;
   let hasTelLink = false;
   const sampleLinks: string[] = [];
+  const sampledLinkCandidates: LinkCandidate[] = [];
+  const seenCandidateUrls = new Set<string>();
 
-  $clean('a[href]').each((_idx, el) => {
-    const href = ($clean(el).attr('href') ?? '').trim();
-    if (!href) return;
+  $clean('a').each((_idx, el) => {
+    const rawHref = $clean(el).attr('href');
+    const href = (rawHref ?? '').trim();
     const lowerHref = href.toLowerCase();
-    if (lowerHref.startsWith('javascript:')) return;
+
+    if (!href || href === '#' || lowerHref.startsWith('javascript:')) {
+      emptyOrInvalidLinkCount += 1;
+      return;
+    }
+
+    const relTokens = ($clean(el).attr('rel') ?? '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (relTokens.includes('nofollow')) nofollowLinkCount += 1;
+    if (relTokens.includes('sponsored')) sponsoredLinkCount += 1;
+    if (relTokens.includes('ugc')) ugcLinkCount += 1;
 
     linkCount += 1;
     const label = normalizeWhitespace($clean(el).text()).slice(0, 60);
@@ -906,17 +1245,36 @@ export function extractWebsiteContentSignals(params: {
     } else {
       try {
         const resolved = new URL(href, effectiveBaseUrl);
+        if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+          emptyOrInvalidLinkCount += 1;
+          return;
+        }
         const parsedHost = resolved.hostname.toLowerCase();
-        if (
-          baseHostname &&
-          (parsedHost === baseHostname || parsedHost.endsWith(`.${baseHostname}`))
-        ) {
+        const isInternal =
+          Boolean(baseHostname) &&
+          (parsedHost === baseHostname || parsedHost.endsWith(`.${baseHostname}`));
+        if (isInternal) {
           internalLinkCount += 1;
         } else {
           externalLinkCount += 1;
         }
+
+        // Collect unique public URLs (ignoring self-page hash-only URLs) for bounded live link testing
+        resolved.hash = '';
+        const normalizedCandidate = resolved.toString();
+        if (
+          normalizedCandidate !== params.finalUrl &&
+          !seenCandidateUrls.has(normalizedCandidate) &&
+          sampledLinkCandidates.length < 20
+        ) {
+          seenCandidateUrls.add(normalizedCandidate);
+          sampledLinkCandidates.push({
+            url: normalizedCandidate,
+            linkType: isInternal ? 'internal' : 'external',
+          });
+        }
       } catch {
-        internalLinkCount += 1;
+        emptyOrInvalidLinkCount += 1;
       }
     }
 
@@ -925,19 +1283,57 @@ export function extractWebsiteContentSignals(params: {
     }
   });
 
-  // Images & alt attribute accessibility (respecting role="presentation" / role="none")
+  // Images & alt attribute accessibility (separating missing alt vs empty alt="" vs descriptive alt)
   let imageCount = 0;
   let imagesMissingAlt = 0;
+  let imagesEmptyAlt = 0;
+  let imagesDescriptiveAlt = 0;
+  let imagesWithDimensions = 0;
+  let modernImageFormatCount = 0;
+  let legacyImageFormatCount = 0;
+
   $clean('img').each((_idx, el) => {
+    const imgNode = $clean(el);
     imageCount += 1;
-    const altAttr = $clean(el).attr('alt');
-    const roleAttr = ($clean(el).attr('role') ?? '').trim().toLowerCase();
-    const isExplicitlyDecorative =
-      altAttr !== undefined &&
-      altAttr.trim() === '' &&
-      (roleAttr === 'presentation' || roleAttr === 'none');
-    if (altAttr === undefined || (altAttr.trim().length === 0 && !isExplicitlyDecorative)) {
+    const altAttr = imgNode.attr('alt');
+    if (altAttr === undefined) {
       imagesMissingAlt += 1;
+    } else if (altAttr.trim().length === 0) {
+      imagesEmptyAlt += 1;
+    } else if (altAttr.trim().length >= 3) {
+      imagesDescriptiveAlt += 1;
+    }
+
+    const widthAttr = (imgNode.attr('width') ?? '').trim();
+    const heightAttr = (imgNode.attr('height') ?? '').trim();
+    if (widthAttr.length > 0 && heightAttr.length > 0) {
+      imagesWithDimensions += 1;
+    }
+
+    const src = imgNode.attr('src') ?? imgNode.attr('data-src') ?? '';
+    const parentPicture = imgNode.closest('picture');
+    const hasModernSource =
+      parentPicture.length > 0 &&
+      parentPicture
+        .find('source')
+        .toArray()
+        .some((sourceEl) => {
+          const typeVal = ($clean(sourceEl).attr('type') ?? '').toLowerCase();
+          const srcsetVal = ($clean(sourceEl).attr('srcset') ?? '').toLowerCase();
+          return (
+            typeVal.includes('webp') ||
+            typeVal.includes('avif') ||
+            srcsetVal.includes('.webp') ||
+            srcsetVal.includes('.avif')
+          );
+        });
+
+    if (hasModernSource) {
+      modernImageFormatCount += 1;
+    } else {
+      const fmt = classifyImageFormat(src);
+      if (fmt === 'modern') modernImageFormatCount += 1;
+      else if (fmt === 'legacy') legacyImageFormatCount += 1;
     }
   });
 
@@ -959,6 +1355,28 @@ export function extractWebsiteContentSignals(params: {
     }
   });
 
+  // Main-content word count (strictly when semantic <main>, <article>, or [role="main"] exists)
+  let mainContentWordCount: number | null = null;
+  const mainContainer = $clean('main, article, [role="main"]').first();
+  if (mainContainer.length > 0) {
+    const mainText = normalizeWhitespace(mainContainer.text());
+    mainContentWordCount = mainText.length > 0 ? mainText.split(/\s+/).filter(Boolean).length : 0;
+  }
+
+  // Duplicate paragraph detection (non-trivial paragraphs >= 40 chars repeated on the same page)
+  const seenParagraphs = new Map<string, number>();
+  let duplicateParagraphCount = 0;
+  $clean('p').each((_idx, el) => {
+    const pText = normalizeWhitespace($clean(el).text()).toLowerCase();
+    if (pText.length >= 40) {
+      const count = (seenParagraphs.get(pText) ?? 0) + 1;
+      seenParagraphs.set(pText, count);
+      if (count === 2) {
+        duplicateParagraphCount += 1;
+      }
+    }
+  });
+
   // Insert spaces between block/element boundaries before reading visible text so adjacent
   // tags like `<h1>Hello</h1><p>World</p>` never fuse into `"HelloWorld"`.
   $clean('p, div, li, h1, h2, h3, h4, h5, h6, br, tr, td, th, section, article, header, footer, nav, a, button, span').each(
@@ -970,6 +1388,7 @@ export function extractWebsiteContentSignals(params: {
   const words = visibleText.length > 0 ? visibleText.split(/\s+/).filter(Boolean) : [];
   const wordCount = words.length;
   const textExcerpt = visibleText.slice(0, MAX_TEXT_EXCERPT_CHARS);
+  const readability = computeReadabilitySignals(visibleText, words);
 
   // Bot-protection / challenge interstitial check
   const botChallengeReason = detectBotChallengePage({
@@ -1079,20 +1498,46 @@ export function extractWebsiteContentSignals(params: {
     h5Headings: h5.samples,
     h6Headings: h6.samples,
     sampleLinks,
+    sampledLinkCandidates,
     textExcerpt,
     wordCount,
+    staticWordCount: extractionSource === 'HTTP_STATIC' ? wordCount : undefined,
+    renderedWordCount: extractionSource === 'BROWSER_RENDERED' ? wordCount : null,
+    mainContentWordCount,
     linkCount,
     internalLinkCount,
     externalLinkCount,
+    nofollowLinkCount,
+    sponsoredLinkCount,
+    ugcLinkCount,
+    emptyOrInvalidLinkCount,
     imageCount,
     imagesMissingAlt,
+    imagesEmptyAlt,
+    imagesDescriptiveAlt,
+    imagesWithDimensions,
+    modernImageFormatCount,
+    legacyImageFormatCount,
     formCount,
     hasContactForm,
     hasMailtoLink,
     hasTelLink,
     hasViewportMeta,
+    viewportContent,
+    viewportBlocksZoom,
     hasCanonicalLink,
+    canonicalUrl,
+    metaRobots,
+    isNoindex,
+    isNofollow,
     hasStructuredData,
+    structuredData,
+    openGraph,
+    twitterCard,
+    duplicateHeadings,
+    headingHierarchyIssues,
+    duplicateParagraphCount,
+    readability,
     sufficientContent,
     insufficientReason,
     fetchError: null,
@@ -1109,6 +1554,7 @@ export function extractWebsiteContentSignals(params: {
     extractionSource,
     extractionWarnings: warnings,
     uninspectableElements,
+    extractedAt: new Date().toISOString(),
     scriptCount,
     externalScriptCount,
     moduleScriptCount,
@@ -1133,18 +1579,73 @@ export function toWebsiteContentSummary(
     ...(snapshot.h5Count !== undefined ? { h5Count: snapshot.h5Count } : {}),
     ...(snapshot.h6Count !== undefined ? { h6Count: snapshot.h6Count } : {}),
     wordCount: snapshot.wordCount,
+    ...(snapshot.staticWordCount !== undefined
+      ? { staticWordCount: snapshot.staticWordCount }
+      : {}),
+    ...(snapshot.renderedWordCount !== undefined
+      ? { renderedWordCount: snapshot.renderedWordCount }
+      : {}),
+    ...(snapshot.mainContentWordCount !== undefined
+      ? { mainContentWordCount: snapshot.mainContentWordCount }
+      : {}),
     linkCount: snapshot.linkCount,
     internalLinkCount: snapshot.internalLinkCount,
     externalLinkCount: snapshot.externalLinkCount,
+    ...(snapshot.nofollowLinkCount !== undefined
+      ? { nofollowLinkCount: snapshot.nofollowLinkCount }
+      : {}),
+    ...(snapshot.sponsoredLinkCount !== undefined
+      ? { sponsoredLinkCount: snapshot.sponsoredLinkCount }
+      : {}),
+    ...(snapshot.ugcLinkCount !== undefined ? { ugcLinkCount: snapshot.ugcLinkCount } : {}),
+    ...(snapshot.emptyOrInvalidLinkCount !== undefined
+      ? { emptyOrInvalidLinkCount: snapshot.emptyOrInvalidLinkCount }
+      : {}),
     imageCount: snapshot.imageCount,
     imagesMissingAlt: snapshot.imagesMissingAlt,
+    ...(snapshot.imagesEmptyAlt !== undefined ? { imagesEmptyAlt: snapshot.imagesEmptyAlt } : {}),
+    ...(snapshot.imagesDescriptiveAlt !== undefined
+      ? { imagesDescriptiveAlt: snapshot.imagesDescriptiveAlt }
+      : {}),
+    ...(snapshot.imagesWithDimensions !== undefined
+      ? { imagesWithDimensions: snapshot.imagesWithDimensions }
+      : {}),
+    ...(snapshot.modernImageFormatCount !== undefined
+      ? { modernImageFormatCount: snapshot.modernImageFormatCount }
+      : {}),
+    ...(snapshot.legacyImageFormatCount !== undefined
+      ? { legacyImageFormatCount: snapshot.legacyImageFormatCount }
+      : {}),
     formCount: snapshot.formCount,
     hasContactForm: snapshot.hasContactForm,
     hasMailtoLink: snapshot.hasMailtoLink,
     hasTelLink: snapshot.hasTelLink,
     hasViewportMeta: snapshot.hasViewportMeta,
+    ...(snapshot.viewportContent !== undefined
+      ? { viewportContent: snapshot.viewportContent }
+      : {}),
+    ...(snapshot.viewportBlocksZoom !== undefined
+      ? { viewportBlocksZoom: snapshot.viewportBlocksZoom }
+      : {}),
     hasCanonicalLink: snapshot.hasCanonicalLink,
+    ...(snapshot.canonicalUrl !== undefined ? { canonicalUrl: snapshot.canonicalUrl } : {}),
+    ...(snapshot.metaRobots !== undefined ? { metaRobots: snapshot.metaRobots } : {}),
+    ...(snapshot.isNoindex !== undefined ? { isNoindex: snapshot.isNoindex } : {}),
+    ...(snapshot.isNofollow !== undefined ? { isNofollow: snapshot.isNofollow } : {}),
     hasStructuredData: snapshot.hasStructuredData,
+    ...(snapshot.structuredData !== undefined ? { structuredData: snapshot.structuredData } : {}),
+    ...(snapshot.openGraph !== undefined ? { openGraph: snapshot.openGraph } : {}),
+    ...(snapshot.twitterCard !== undefined ? { twitterCard: snapshot.twitterCard } : {}),
+    ...(snapshot.duplicateHeadings !== undefined
+      ? { duplicateHeadings: [...snapshot.duplicateHeadings] }
+      : {}),
+    ...(snapshot.headingHierarchyIssues !== undefined
+      ? { headingHierarchyIssues: [...snapshot.headingHierarchyIssues] }
+      : {}),
+    ...(snapshot.duplicateParagraphCount !== undefined
+      ? { duplicateParagraphCount: snapshot.duplicateParagraphCount }
+      : {}),
+    ...(snapshot.readability !== undefined ? { readability: snapshot.readability } : {}),
     sufficientContent: snapshot.sufficientContent,
     insufficientReason: snapshot.insufficientReason,
     fetchError: snapshot.fetchError,
@@ -1186,6 +1687,7 @@ export function toWebsiteContentSummary(
     ...(snapshot.uninspectableElements !== undefined
       ? { uninspectableElements: [...snapshot.uninspectableElements] }
       : {}),
+    ...(snapshot.extractedAt !== undefined ? { extractedAt: snapshot.extractedAt } : {}),
   };
 }
 
