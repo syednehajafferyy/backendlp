@@ -118,6 +118,26 @@ export function createAuthController(params: {
       }
     },
 
+    session: async (req: Request, res: Response): Promise<void> => {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const rawRefreshToken = extractRefreshCookie(req);
+      const status = await authService.checkSession(rawRefreshToken);
+
+      if (status.clearStaleCookie) {
+        res.clearCookie(
+          REFRESH_COOKIE_NAME,
+          buildClearRefreshCookieOptions(cookieSecure, cookieSameSite),
+        );
+      }
+
+      res.status(200).json({
+        success: true,
+        data: {
+          authenticated: status.authenticated,
+        },
+      });
+    },
+
     logout: async (req: Request, res: Response): Promise<void> => {
       const rawRefreshToken = extractRefreshCookie(req);
       await authService.logout(rawRefreshToken);

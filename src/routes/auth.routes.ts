@@ -27,6 +27,8 @@ export function createAuthRouter(deps: AuthRouterDependencies): Router {
     asyncHandler(deps.controller.login),
   );
 
+  router.get('/session', asyncHandler(deps.controller.session));
+
   router.post(
     '/refresh',
     deps.authRateLimiter,

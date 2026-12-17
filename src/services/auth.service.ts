@@ -252,6 +252,40 @@ export function createAuthService(deps: AuthServiceDependencies) {
       };
     },
 
+    async checkSession(
+      rawRefreshToken: string | undefined,
+    ): Promise<{ readonly authenticated: boolean; readonly clearStaleCookie: boolean }> {
+      if (!rawRefreshToken) {
+        return { authenticated: false, clearStaleCookie: false };
+      }
+
+      let payload: ReturnType<typeof verifyRefreshToken>;
+      try {
+        payload = verifyRefreshToken(rawRefreshToken, env.JWT_REFRESH_SECRET);
+      } catch {
+        return { authenticated: false, clearStaleCookie: true };
+      }
+
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+      const storedToken = await models.refreshToken.findByTokenHash(tokenHash);
+      if (
+        !storedToken ||
+        storedToken.userId !== payload.sub ||
+        storedToken.familyId !== payload.familyId ||
+        storedToken.revokedAt !== null ||
+        storedToken.expiresAt.getTime() <= Date.now()
+      ) {
+        return { authenticated: false, clearStaleCookie: true };
+      }
+
+      const found = await models.user.findByIdWithWorkspace(storedToken.userId);
+      if (!found || !found.user.isActive) {
+        return { authenticated: false, clearStaleCookie: true };
+      }
+
+      return { authenticated: true, clearStaleCookie: false };
+    },
+
     async logout(rawRefreshToken: string | undefined): Promise<void> {
       if (!rawRefreshToken) {
         return;

@@ -491,6 +491,33 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
         },
       },
 
+      '/api/v1/auth/session': {
+        get: {
+          tags: ['Authentication'],
+          summary: 'Non-mutating HttpOnly refresh session check',
+          description:
+            'Checks whether a valid, non-expired, non-revoked `lp_refresh_token` cookie exists without rotating tokens or returning 401 console errors.',
+          security: REFRESH_COOKIE_AUTH,
+          responses: {
+            '200': {
+              description: 'Boolean session presence indicator',
+              content: jsonContent({
+                type: 'object',
+                required: ['success', 'data'],
+                properties: {
+                  success: { type: 'boolean', enum: [true] },
+                  data: {
+                    type: 'object',
+                    required: ['authenticated'],
+                    properties: { authenticated: { type: 'boolean' } },
+                  },
+                },
+              }),
+            },
+          },
+        },
+      },
+
       '/api/v1/auth/refresh': {
         post: {
           tags: ['Authentication'],
