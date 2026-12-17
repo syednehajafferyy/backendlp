@@ -3,7 +3,7 @@ import { EnvValidationError } from '../src/config/env';
 import { getRuntime } from '../src/runtime';
 
 export const config = {
-  maxDuration: 30,
+  maxDuration: 60,
 };
 
 /**

@@ -282,11 +282,29 @@ export function parseRobotsTxt(rawText: string): {
   readonly sitemapUrls: string[];
 } {
   const lines = rawText.split(/\r?\n/);
-  let inWildcardAgent = false;
-  let wildcardHasDisallowAll = false;
-  let wildcardHasAllowRoot = false;
+
+  interface AgentGroupState {
+    disallowAll: boolean;
+    allowRoot: boolean;
+  }
+
+  let currentAgents: string[] = [];
+  let seenRuleInGroup = false;
+  const groups = new Map<string, AgentGroupState>();
+
   let disallowedPathCount = 0;
   const sitemapSet = new Set<string>();
+
+  const ensureGroup = (agent: string): AgentGroupState | null => {
+    if (agent !== '*' && agent !== 'googlebot') {
+      return null;
+    }
+    const existing = groups.get(agent);
+    if (existing) return existing;
+    const created: AgentGroupState = { disallowAll: false, allowRoot: false };
+    groups.set(agent, created);
+    return created;
+  };
 
   for (const rawLine of lines) {
     const line = rawLine.replace(/#.*$/, '').trim();
@@ -297,25 +315,49 @@ export function parseRobotsTxt(rawText: string): {
     const value = line.slice(colonIdx + 1).trim();
 
     if (directive === 'user-agent') {
-      inWildcardAgent = value === '*';
+      // RFC 9309: consecutive User-agent lines share one rule group;
+      // a User-agent line after Allow/Disallow starts a new group.
+      if (seenRuleInGroup) {
+        currentAgents = [];
+        seenRuleInGroup = false;
+      }
+      const normalizedAgent = value.toLowerCase();
+      currentAgents.push(normalizedAgent);
+      ensureGroup(normalizedAgent);
     } else if (directive === 'disallow') {
+      seenRuleInGroup = true;
       if (value.length > 0) {
         disallowedPathCount += 1;
       }
-      if (inWildcardAgent && value === '/') {
-        wildcardHasDisallowAll = true;
+      if (value === '/' || value === '/*') {
+        for (const agent of currentAgents) {
+          const grp = ensureGroup(agent);
+          if (grp) grp.disallowAll = true;
+        }
       }
     } else if (directive === 'allow') {
-      if (inWildcardAgent && value === '/') {
-        wildcardHasAllowRoot = true;
+      seenRuleInGroup = true;
+      // RFC 9309: Allow: / or Allow: /$ explicitly permits crawling the root page
+      if (value === '/' || value === '/$') {
+        for (const agent of currentAgents) {
+          const grp = ensureGroup(agent);
+          if (grp) grp.allowRoot = true;
+        }
       }
     } else if (directive === 'sitemap' && /^https?:\/\//i.test(value)) {
       sitemapSet.add(value);
     }
   }
 
+  // RFC 9309 precedence: if an explicit Googlebot group exists, it overrides User-agent: *
+  const googlebotGroup = groups.get('googlebot');
+  const wildcardGroup = groups.get('*');
+  const blocksAllCrawlers = googlebotGroup
+    ? googlebotGroup.disallowAll && !googlebotGroup.allowRoot
+    : Boolean(wildcardGroup && wildcardGroup.disallowAll && !wildcardGroup.allowRoot);
+
   return {
-    blocksAllCrawlers: wildcardHasDisallowAll && !wildcardHasAllowRoot,
+    blocksAllCrawlers,
     disallowedPathCount,
     sitemapUrls: Array.from(sitemapSet).slice(0, 5),
   };

@@ -5,7 +5,7 @@ export const PAGESPEED_ENDPOINT =
   'https://www.googleapis.com/pagespeedonline/v5/runPagespeed' as const;
 
 export const DEFAULT_PAGESPEED_TIMEOUT_MS = 45_000;
-export const DEFAULT_DUAL_PAGESPEED_TIMEOUT_MS = 18_000;
+export const DEFAULT_DUAL_PAGESPEED_TIMEOUT_MS = 26_000;
 export const DEFAULT_PAGESPEED_MAX_RETRIES = 1;
 export const DEFAULT_PAGESPEED_BACKOFF_MS = 500;
 

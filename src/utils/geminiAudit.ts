@@ -274,12 +274,13 @@ function buildNonCompletedAnalysis(params: {
   readonly status: 'SKIPPED' | 'UNAVAILABLE' | 'FAILED';
   readonly model: string | null;
   readonly error: string;
+  readonly source?: 'GEMINI_PRIMARY_AUDIT' | 'GEMINI_GROUNDED_SUMMARY';
 }): GeminiAuditAnalysis {
   return {
     status: params.status,
     provider: 'gemini',
     model: params.model,
-    source: 'GEMINI_PRIMARY_AUDIT',
+    source: params.source ?? 'GEMINI_PRIMARY_AUDIT',
     disclaimer: GEMINI_ANALYSIS_DISCLAIMER,
     analyzedAt: null,
     summary: null,

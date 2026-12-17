@@ -21,11 +21,30 @@ describe('Technical crawl parsers (robots.txt & sitemap.xml)', () => {
     );
     expect(blockedRobots.blocksAllCrawlers).toBe(true);
 
-    // User-agent: * with Disallow: / overridden by Allow: / should not be flagged as blocking all
+    // User-agent: * with Disallow: / overridden by Allow: / or Allow: /$ should not be flagged
     const allowOverride = parseRobotsTxt(
-      ['User-agent: *', 'Disallow: /', 'Allow: /'].join('\n'),
+      ['User-agent: *', 'Allow: /$', 'Disallow: /'].join('\n'),
     );
     expect(allowOverride.blocksAllCrawlers).toBe(false);
+
+    // RFC 9309: explicit Googlebot allowlist overrides User-agent: * Disallow: /
+    const googlebotAllowlist = parseRobotsTxt(
+      [
+        'User-agent: Googlebot',
+        'User-agent: Bingbot',
+        'Allow: /',
+        '',
+        'User-agent: *',
+        'Disallow: /',
+      ].join('\n'),
+    );
+    expect(googlebotAllowlist.blocksAllCrawlers).toBe(false);
+
+    // Explicit Googlebot Disallow: / must still be flagged as blocking
+    const googlebotBlocked = parseRobotsTxt(
+      ['User-agent: Googlebot', 'Disallow: /'].join('\n'),
+    );
+    expect(googlebotBlocked.blocksAllCrawlers).toBe(true);
   });
 
   it('validates XML sitemap urlset, sitemapindex, and rejects HTML fallback responses', () => {

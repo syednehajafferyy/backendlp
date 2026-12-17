@@ -45,7 +45,7 @@ describe('Vercel Serverless Entry Point & Cross-Origin Cookie Config', () => {
     expect(vercelConfig.routes).toEqual([
       { src: '/(.*)', dest: 'api/index.ts' },
     ]);
-    expect(vercelFunctionConfig).toEqual({ maxDuration: 30 });
+    expect(vercelFunctionConfig).toEqual({ maxDuration: 60 });
 
     const apiFiles = fs.readdirSync(path.join(repoRoot, 'api'));
     expect(apiFiles).toEqual(['index.ts']);
