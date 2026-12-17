@@ -64,6 +64,30 @@ function createStubRedis(available: boolean): RedisManager {
 describe('Express application foundation (app.ts)', () => {
   const silentLogger = createLogger({ level: 'silent' });
 
+  it('returns friendly JSON status payload with requestId on GET /', async () => {
+    const app = createApp({
+      env: TEST_ENV,
+      redis: createStubRedis(true),
+      logger: silentLogger,
+    });
+
+    const res = await request(app).get('/');
+    expect(res.status).toBe(200);
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-powered-by']).toBeUndefined();
+    expect(res.body).toEqual({
+      success: true,
+      data: {
+        service: 'LeadScope API',
+        status: 'ok',
+        version: '1.0.0',
+        health: '/health',
+        docs: '/api/docs',
+      },
+      requestId: res.headers['x-request-id'],
+    });
+  });
+
   it('honestly reports degraded status on /health when Redis is unavailable', async () => {
     const app = createApp({
       env: TEST_ENV,

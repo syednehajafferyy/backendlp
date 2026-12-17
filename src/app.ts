@@ -51,7 +51,22 @@ export function createApp(deps: CreateAppDependencies): Express {
   app.use(express.urlencoded({ extended: true, limit: '100kb' }));
   app.use(cookieParser());
 
-  // 5. Health endpoint — reports genuine live Redis diagnostics (never fakes healthy)
+  // 5. Root API status endpoint
+  app.get('/', (req: Request, res: Response) => {
+    res.status(200).json({
+      success: true,
+      data: {
+        service: 'LeadScope API',
+        status: 'ok',
+        version: '1.0.0',
+        health: '/health',
+        docs: '/api/docs',
+      },
+      requestId: req.requestId,
+    });
+  });
+
+  // 6. Health endpoint — reports genuine live Redis diagnostics (never fakes healthy)
   app.get(
     '/health',
     asyncHandler(async (req: Request, res: Response) => {
