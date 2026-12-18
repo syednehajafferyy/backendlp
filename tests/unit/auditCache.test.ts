@@ -468,7 +468,7 @@ describe('AuditEngine v2 Redis 24h cache, Force Refresh, and resilience behavior
 
     const firstRaw = first.report.rawPayload as Record<string, unknown>;
     expect(firstRaw.scoringVersion).toBe('2.0.0');
-    expect(firstRaw.auditEngine).toBe('LEADSCOPE_V2');
+    expect(firstRaw.auditEngine).toBe('LEADPULSE_V2');
     const originalAuditedAt = firstRaw.auditedAt;
 
     // 2. Warm hit -> 0 external calls, 0 credits deducted, original auditedAt preserved

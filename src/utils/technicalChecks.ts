@@ -115,7 +115,7 @@ function fetchBoundedTextHop(
     const pinnedLookup = createPinnedLookup(target.resolvedIp, target.family);
     const headers = {
       Host: target.hostname,
-      'User-Agent': 'LeadScope-AuditBot/2.0',
+      'User-Agent': 'LeadPulse-AuditBot/2.0',
       Accept: 'text/plain,application/xml,text/xml,text/html,*/*;q=0.5',
       'Accept-Encoding': 'gzip, deflate, br, identity',
     };

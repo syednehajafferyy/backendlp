@@ -289,7 +289,7 @@ function runPipeline(input: SeoCheckEngineInput) {
   });
 }
 
-describe('LeadScope v2 10-category SEO audit checks and deterministic scoring', () => {
+describe('LeadPulse v2 10-category SEO audit checks and deterministic scoring', () => {
   it('defines exactly 10 categories whose weights sum cleanly to 100', () => {
     expect(SEO_CATEGORY_DEFINITIONS).toHaveLength(10);
     const totalWeight = SEO_CATEGORY_DEFINITIONS.reduce((acc, c) => acc + c.weight, 0);

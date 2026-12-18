@@ -78,7 +78,7 @@ describe('Express application foundation (app.ts)', () => {
     expect(res.body).toEqual({
       success: true,
       data: {
-        service: 'LeadScope API',
+        service: 'LeadPulse API',
         status: 'ok',
         version: '1.0.0',
         health: '/health',

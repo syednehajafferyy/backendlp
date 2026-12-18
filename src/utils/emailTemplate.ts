@@ -20,7 +20,7 @@ export interface AuditEmailTemplateInput {
   readonly opportunityScore: number;
   readonly executedAtIso: string;
   readonly customMessage?: string;
-  readonly auditEngine?: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED';
+  readonly auditEngine?: 'LEADPULSE_V2' | 'GEMINI' | 'PAGESPEED';
   readonly lighthouseMetricsMeasured?: boolean;
   readonly overallGrade?: string | null;
   readonly aiSummary?: string | null;
@@ -57,7 +57,7 @@ export function renderAuditOutreachEmail(
   const seoColor = getScoreBadgeColor(input.seoScore);
   const httpLabel = input.httpStatus !== null ? `HTTP ${input.httpStatus}` : 'Unreachable';
 
-  const isV2Audit = input.auditEngine === 'LEADSCOPE_V2';
+  const isV2Audit = input.auditEngine === 'LEADPULSE_V2';
   const isGeminiAudit = input.auditEngine === 'GEMINI';
   const showLighthouseScores =
     input.lighthouseMetricsMeasured ?? (!isGeminiAudit);

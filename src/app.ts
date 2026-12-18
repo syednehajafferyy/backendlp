@@ -56,7 +56,7 @@ export function createApp(deps: CreateAppDependencies): Express {
     res.status(200).json({
       success: true,
       data: {
-        service: 'LeadScope API',
+        service: 'LeadPulse API',
         status: 'ok',
         version: '1.0.0',
         health: '/health',

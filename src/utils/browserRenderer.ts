@@ -249,7 +249,7 @@ async function renderViaPlaywright(
 
     const context = await browser.newContext({
       userAgent:
-        'Mozilla/5.0 (compatible; LeadScope-AuditBot/1.0; +https://leadscope.local) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (compatible; LeadPulse-AuditBot/1.0; +https://leadpulse.local) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       viewport: { width: 1280, height: 800 },
       javaScriptEnabled: true,
       ignoreHTTPSErrors: false,

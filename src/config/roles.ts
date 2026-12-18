@@ -1,7 +1,7 @@
 import type { UserRole } from '../types/express';
 
 export const DESIGNATED_ADMIN_EMAIL = 'syednehajaffery.tms@gmail.com' as const;
-export const DESIGNATED_ADMIN_DISPLAY_NAME = 'LeadScope Administrator' as const;
+export const DESIGNATED_ADMIN_DISPLAY_NAME = 'LeadPulse Administrator' as const;
 
 /**
  * 12-round bcryptjs hash for the designated single-admin account.

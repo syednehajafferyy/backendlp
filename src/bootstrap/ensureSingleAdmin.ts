@@ -61,6 +61,7 @@ export async function ensureSingleAdminAccount(
       const updated = await tx.user.update({
         where: { id: existingAdmin.id },
         data: {
+          name: DESIGNATED_ADMIN_DISPLAY_NAME,
           email: DESIGNATED_ADMIN_EMAIL,
           role: UserRole.ADMIN,
           isActive: true,
@@ -69,7 +70,7 @@ export async function ensureSingleAdminAccount(
       });
       adminId = updated.id;
     } else {
-      // Attach to primary existing workspace if present, otherwise create LeadScope Admin Workspace
+      // Attach to primary existing workspace if present, otherwise create LeadPulse Admin Workspace
       let workspace = await tx.workspace.findFirst({
         orderBy: { createdAt: 'asc' },
       });
@@ -77,8 +78,8 @@ export async function ensureSingleAdminAccount(
       if (!workspace) {
         workspace = await tx.workspace.create({
           data: {
-            name: 'LeadScope Admin Workspace',
-            slug: 'leadscope-admin-workspace',
+            name: 'LeadPulse Admin Workspace',
+            slug: 'leadpulse-admin-workspace',
             auditCredits: 100,
             planTier: PlanTier.ENTERPRISE,
           },

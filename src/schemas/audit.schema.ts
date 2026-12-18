@@ -383,7 +383,7 @@ export const seoAuditReportSchema = z.object({
 });
 
 export const cachedAuditPayloadSchema = z.object({
-  auditEngine: z.literal('LEADSCOPE_V2'),
+  auditEngine: z.literal('LEADPULSE_V2'),
   scoringVersion: z.literal(SEO_SCORING_VERSION),
   lighthouseMetricsMeasured: z.boolean(),
   hostname: z.string().min(1),

@@ -93,7 +93,7 @@ function createNodemailerTransport(env: AppEnv): MailTransportAdapter {
 }
 
 function extractAuditEmailContext(rawPayload: unknown): {
-  readonly auditEngine: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED';
+  readonly auditEngine: 'LEADPULSE_V2' | 'GEMINI' | 'PAGESPEED';
   readonly lighthouseMetricsMeasured: boolean;
   readonly overallGrade: string | null;
   readonly aiSummary: string | null;
@@ -111,9 +111,13 @@ function extractAuditEmailContext(rawPayload: unknown): {
     };
   }
   const rec = rawPayload as Record<string, unknown>;
-  const auditEngine: 'LEADSCOPE_V2' | 'GEMINI' | 'PAGESPEED' =
-    rec.auditEngine === 'LEADSCOPE_V2'
-      ? 'LEADSCOPE_V2'
+  const seoAudit =
+    typeof rec.seoAudit === 'object' && rec.seoAudit !== null && !Array.isArray(rec.seoAudit)
+      ? (rec.seoAudit as Record<string, unknown>)
+      : null;
+  const auditEngine: 'LEADPULSE_V2' | 'GEMINI' | 'PAGESPEED' =
+    rec.auditEngine === 'LEADPULSE_V2' || seoAudit !== null
+      ? 'LEADPULSE_V2'
       : rec.auditEngine === 'GEMINI'
         ? 'GEMINI'
         : 'PAGESPEED';
@@ -122,10 +126,6 @@ function extractAuditEmailContext(rawPayload: unknown): {
       ? rec.lighthouseMetricsMeasured
       : auditEngine === 'PAGESPEED';
 
-  const seoAudit =
-    typeof rec.seoAudit === 'object' && rec.seoAudit !== null && !Array.isArray(rec.seoAudit)
-      ? (rec.seoAudit as Record<string, unknown>)
-      : null;
   const overallGrade =
     seoAudit && typeof seoAudit.overallGrade === 'string' ? seoAudit.overallGrade : null;
 

@@ -199,7 +199,7 @@ function toJsonPayload(
     technicalSignals: payload.technicalSignals ? toPrismaJsonValue(payload.technicalSignals) : null,
     seoAudit: toPrismaJsonValue(payload.seoAudit),
     scoring: {
-      mode: 'LEADSCOPE_V2_WEIGHTED',
+      mode: 'LEADPULSE_V2_WEIGHTED',
       scoringVersion: payload.scoringVersion,
       score: payload.seoAudit.overallScore,
       grade: payload.seoAudit.overallGrade,
@@ -504,7 +504,7 @@ export function createAuditEngineService(deps: AuditEngineDependencies) {
       }
 
       const payload: CachedAuditPayload = {
-        auditEngine: 'LEADSCOPE_V2',
+        auditEngine: 'LEADPULSE_V2',
         scoringVersion: SEO_SCORING_VERSION,
         lighthouseMetricsMeasured,
         hostname: params.validatedHost.hostname,

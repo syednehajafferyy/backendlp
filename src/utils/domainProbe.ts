@@ -278,7 +278,7 @@ export function defaultSingleHttpHop(
     const pinnedLookup = createPinnedLookup(target.resolvedIp, target.family);
     const commonHeaders = {
       Host: target.hostname,
-      'User-Agent': 'LeadScope-AuditBot/2.0',
+      'User-Agent': 'LeadPulse-AuditBot/2.0',
       Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
       'Accept-Encoding': 'gzip, deflate, br',
     };

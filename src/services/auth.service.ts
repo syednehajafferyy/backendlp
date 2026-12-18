@@ -363,7 +363,7 @@ export function createAuthService(deps: AuthServiceDependencies) {
     ): Promise<PublicUserDto> {
       if (input.role && input.role !== 'PUBLIC') {
         throw ApiError.forbidden(
-          'Only one administrator account is permitted in LeadScope.',
+          'Only one administrator account is permitted in LeadPulse.',
           'SINGLE_ADMIN_VIOLATION',
         );
       }
