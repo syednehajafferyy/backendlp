@@ -3,6 +3,7 @@ import { requireAuthUser } from '../middlewares/auth.middleware';
 import { getValidatedBody, getValidatedParams } from '../middlewares/validate.middleware';
 import {
   createWorkspaceUserBodySchema,
+  updateWorkspaceUserBodySchema,
   userIdParamsSchema,
 } from '../schemas/auth.schema';
 import type { AuthService } from '../services/auth.service';
@@ -39,6 +40,26 @@ export function createUserController(authService: AuthService) {
         success: true,
         data: created,
       });
+    },
+
+    update: async (req: Request, res: Response): Promise<void> => {
+      requireAuthUser(req);
+      const params = getValidatedParams(req, userIdParamsSchema);
+      const body = getValidatedBody(req, updateWorkspaceUserBodySchema);
+      const updated = await authService.updateUserByAdmin(params.id, body);
+
+      res.status(200).json({
+        success: true,
+        data: updated,
+      });
+    },
+
+    remove: async (req: Request, res: Response): Promise<void> => {
+      const authUser = requireAuthUser(req);
+      const params = getValidatedParams(req, userIdParamsSchema);
+      await authService.deleteUserByAdmin(authUser.id, params.id);
+
+      res.status(204).send();
     },
   };
 }

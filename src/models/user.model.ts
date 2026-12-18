@@ -138,6 +138,81 @@ export function createUserModel(prisma: PrismaClient) {
       });
     },
 
+    async updateById(
+      id: string,
+      data: {
+        readonly name?: string;
+        readonly email?: string;
+        readonly passwordHash?: string;
+      },
+    ): Promise<PublicUserRecord> {
+      return prisma.user.update({
+        where: { id },
+        data: {
+          ...(data.name !== undefined ? { name: data.name } : {}),
+          ...(data.email !== undefined ? { email: data.email.toLowerCase().trim() } : {}),
+          ...(data.passwordHash !== undefined ? { passwordHash: data.passwordHash } : {}),
+        },
+        select: PUBLIC_USER_SELECT,
+      });
+    },
+
+    /**
+     * Safely removes a PUBLIC user without losing any preserved leads or audit reports:
+     * - Reassigns any leads created by this user to `fallbackCreatorId` (Lead.createdBy is Restrict)
+     * - Unassigns any leads currently assigned to this user
+     * - Revokes/removes refresh tokens and deletes the user record
+     * - Cleans up the user's workspace ONLY if it has zero remaining users, leads, audits, and webhooks
+     */
+    async deletePublicUserSafely(params: {
+      readonly userId: string;
+      readonly fallbackCreatorId: string;
+    }): Promise<void> {
+      await prisma.$transaction(async (tx) => {
+        const target = await tx.user.findUnique({
+          where: { id: params.userId },
+          select: { id: true, workspaceId: true },
+        });
+        if (!target) {
+          return;
+        }
+
+        await tx.lead.updateMany({
+          where: { createdById: params.userId },
+          data: { createdById: params.fallbackCreatorId },
+        });
+
+        await tx.lead.updateMany({
+          where: { assignedToId: params.userId },
+          data: { assignedToId: null },
+        });
+
+        await tx.refreshToken.deleteMany({
+          where: { userId: params.userId },
+        });
+
+        await tx.user.delete({
+          where: { id: params.userId },
+        });
+
+        const [remUsers, remLeads, remAudits, remWebhooks] = await Promise.all([
+          tx.user.count({ where: { workspaceId: target.workspaceId } }),
+          tx.lead.count({ where: { workspaceId: target.workspaceId } }),
+          tx.auditReport.count({ where: { workspaceId: target.workspaceId } }),
+          tx.webhookEvent.count({ where: { workspaceId: target.workspaceId } }),
+        ]);
+
+        if (remUsers === 0 && remLeads === 0 && remAudits === 0 && remWebhooks === 0) {
+          await tx.creditTransaction.deleteMany({
+            where: { workspaceId: target.workspaceId },
+          });
+          await tx.workspace.delete({
+            where: { id: target.workspaceId },
+          });
+        }
+      });
+    },
+
     /**
      * Registers a new workspace (with starter audit credits) and its initial ADMIN user atomically.
      */

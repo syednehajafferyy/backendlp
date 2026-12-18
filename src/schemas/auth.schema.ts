@@ -50,6 +50,23 @@ export const createWorkspaceUserBodySchema = z
   })
   .strict();
 
+export const updateWorkspaceUserBodySchema = z
+  .object({
+    name: sanitizedNameSchema.optional(),
+    email: z.string().trim().toLowerCase().email('Must be a valid email address').max(255).optional(),
+    password: passwordSchema.optional(),
+    role: z.enum(['ADMIN', 'PUBLIC']).optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.email !== undefined ||
+      data.password !== undefined ||
+      data.role !== undefined,
+    'At least one field must be provided to update a user',
+  );
+
 export const userIdParamsSchema = z
   .object({
     id: z.string().uuid('User ID must be a valid UUID'),
@@ -59,5 +76,6 @@ export const userIdParamsSchema = z
 export type RegisterBody = z.infer<typeof registerBodySchema>;
 export type LoginBody = z.infer<typeof loginBodySchema>;
 export type CreateWorkspaceUserBody = z.infer<typeof createWorkspaceUserBodySchema>;
+export type UpdateWorkspaceUserBody = z.infer<typeof updateWorkspaceUserBodySchema>;
 export type UserIdParams = z.infer<typeof userIdParamsSchema>;
 

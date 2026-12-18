@@ -239,6 +239,31 @@ describe('Strict Single-Admin & Public Role Enforcement (End-to-End API Suite)',
           users.set(created.id, created);
           return { user: created, workspace: ws };
         }),
+        updateById: vi.fn(async (id: string, data: { name?: string; email?: string; passwordHash?: string }) => {
+          const existing = users.get(id);
+          if (!existing) throw new Error('User not found');
+          const updated: User = {
+            ...existing,
+            ...(data.name !== undefined ? { name: data.name } : {}),
+            ...(data.email !== undefined ? { email: data.email } : {}),
+            ...(data.passwordHash !== undefined ? { passwordHash: data.passwordHash } : {}),
+            updatedAt: new Date(),
+          };
+          users.set(id, updated);
+          return updated;
+        }),
+        deletePublicUserSafely: vi.fn(async (params: { userId: string; fallbackCreatorId: string }) => {
+          for (const [leadId, lead] of leads.entries()) {
+            if (lead.createdById === params.userId || lead.assignedToId === params.userId) {
+              leads.set(leadId, {
+                ...lead,
+                createdById: lead.createdById === params.userId ? params.fallbackCreatorId : lead.createdById,
+                assignedToId: lead.assignedToId === params.userId ? null : lead.assignedToId,
+              });
+            }
+          }
+          users.delete(params.userId);
+        }),
       },
       refreshToken: {
         create: vi.fn(async () => ({})),
@@ -501,5 +526,83 @@ describe('Strict Single-Admin & Public Role Enforcement (End-to-End API Suite)',
       .send({ assignedToId: bobUser.id });
     expect(reassigned.status).toBe(200);
     expect(reassigned.body.data.assignedToId).toBe(bobUser.id);
+  });
+
+  it('allows ADMIN to edit and safely delete PUBLIC users while blocking PUBLIC callers and protecting the single ADMIN', async () => {
+    const { app, adminUser, aliceUser, bobUser, leadForAlice } = await createTestHarness();
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      email: adminUser.email,
+      password: 'admin@123',
+      portal: 'ADMIN',
+    });
+    const adminToken = adminLogin.body.data.accessToken as string;
+
+    const aliceLogin = await request(app).post('/api/v1/auth/login').send({
+      email: aliceUser.email,
+      password: 'PublicUser123!',
+      portal: 'PUBLIC',
+    });
+    const aliceToken = aliceLogin.body.data.accessToken as string;
+
+    // PUBLIC user cannot PATCH or DELETE users -> 403
+    expect(
+      (
+        await request(app)
+          .patch(`/api/v1/users/${bobUser.id}`)
+          .set('Authorization', `Bearer ${aliceToken}`)
+          .send({ name: 'Hacked Bob' })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(app)
+          .delete(`/api/v1/users/${bobUser.id}`)
+          .set('Authorization', `Bearer ${aliceToken}`)
+      ).status,
+    ).toBe(403);
+
+    // ADMIN cannot escalate a PUBLIC user to ADMIN -> 403
+    const escalateRes = await request(app)
+      .patch(`/api/v1/users/${bobUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ role: 'ADMIN' });
+    expect(escalateRes.status).toBe(403);
+    expect(escalateRes.body.error.code).toBe('SINGLE_ADMIN_VIOLATION');
+
+    // ADMIN cannot change designated admin email or delete the designated admin -> 403
+    const adminEmailChange = await request(app)
+      .patch(`/api/v1/users/${adminUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ email: 'other@example.com' });
+    expect(adminEmailChange.status).toBe(403);
+
+    const deleteAdminRes = await request(app)
+      .delete(`/api/v1/users/${adminUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(deleteAdminRes.status).toBe(403);
+    expect(deleteAdminRes.body.error.code).toBe('SINGLE_ADMIN_VIOLATION');
+
+    // ADMIN updates Bob's name and email cleanly
+    const updatedBob = await request(app)
+      .patch(`/api/v1/users/${bobUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ name: 'Robert Public', email: 'robert@example.com' });
+    expect(updatedBob.status).toBe(200);
+    expect(updatedBob.body.data.name).toBe('Robert Public');
+    expect(updatedBob.body.data.email).toBe('robert@example.com');
+    expect(updatedBob.body.data.role).toBe('PUBLIC');
+
+    // ADMIN safely deletes Alice -> 204 and her assigned lead remains preserved (unassigned, never deleted)
+    const delAlice = await request(app)
+      .delete(`/api/v1/users/${aliceUser.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delAlice.status).toBe(204);
+
+    const remainingLead = await request(app)
+      .get(`/api/v1/leads/${leadForAlice.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(remainingLead.status).toBe(200);
+    expect(remainingLead.body.data.assignedToId).toBeNull();
   });
 });

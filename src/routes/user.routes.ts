@@ -4,6 +4,7 @@ import { authorizeRoles } from '../middlewares/rbac.middleware';
 import { validate } from '../middlewares/validate.middleware';
 import {
   createWorkspaceUserBodySchema,
+  updateWorkspaceUserBodySchema,
   userIdParamsSchema,
 } from '../schemas/auth.schema';
 import { asyncHandler } from '../utils/asyncHandler';
@@ -36,6 +37,20 @@ export function createUserRouter(deps: UserRouterDependencies): Router {
     authorizeRoles('ADMIN'),
     validate({ body: createWorkspaceUserBodySchema }),
     asyncHandler(deps.controller.create),
+  );
+
+  router.patch(
+    '/:id',
+    authorizeRoles('ADMIN'),
+    validate({ params: userIdParamsSchema, body: updateWorkspaceUserBodySchema }),
+    asyncHandler(deps.controller.update),
+  );
+
+  router.delete(
+    '/:id',
+    authorizeRoles('ADMIN'),
+    validate({ params: userIdParamsSchema }),
+    asyncHandler(deps.controller.remove),
   );
 
   return router;

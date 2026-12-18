@@ -16,6 +16,7 @@ import type {
   CreateWorkspaceUserBody,
   LoginBody,
   RegisterBody,
+  UpdateWorkspaceUserBody,
 } from '../schemas/auth.schema';
 import type { AuthenticatedUser } from '../types/express';
 import { ApiError } from '../utils/ApiError';
@@ -384,6 +385,84 @@ export function createAuthService(deps: AuthServiceDependencies) {
         role: 'PUBLIC',
       });
       return toPublicUserDto(created);
+    },
+
+    async updateUserByAdmin(
+      targetUserId: string,
+      input: UpdateWorkspaceUserBody,
+    ): Promise<PublicUserDto> {
+      const target = await models.user.findActiveById(targetUserId);
+      if (!target) {
+        throw ApiError.notFound('User not found', 'USER_NOT_FOUND');
+      }
+
+      const targetRole = resolveAuthoritativeUserRole(target.email, target.role);
+      if (input.role !== undefined && input.role !== targetRole) {
+        throw ApiError.forbidden(
+          'Only one administrator account is permitted in LeadPulse.',
+          'SINGLE_ADMIN_VIOLATION',
+        );
+      }
+
+      if (isDesignatedAdminEmail(target.email)) {
+        if (input.email !== undefined && !isDesignatedAdminEmail(input.email)) {
+          throw ApiError.forbidden(
+            'Cannot change the designated administrator email address.',
+            'SINGLE_ADMIN_VIOLATION',
+          );
+        }
+      } else if (input.email !== undefined && input.email !== target.email.toLowerCase()) {
+        if (isDesignatedAdminEmail(input.email)) {
+          throw ApiError.conflict(
+            'The designated administrator account already exists and cannot be duplicated.',
+            'EMAIL_RESERVED',
+          );
+        }
+        const existingWithEmail = await models.user.findByEmailWithWorkspace(input.email);
+        if (existingWithEmail && existingWithEmail.user.id !== target.id) {
+          throw ApiError.conflict(
+            'An account with this email address already exists.',
+            'EMAIL_EXISTS',
+          );
+        }
+      }
+
+      const passwordHash =
+        input.password !== undefined ? await hashPassword(input.password) : undefined;
+
+      const updated = await models.user.updateById(target.id, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.email !== undefined && !isDesignatedAdminEmail(target.email)
+          ? { email: input.email }
+          : {}),
+        ...(passwordHash !== undefined ? { passwordHash } : {}),
+      });
+
+      return toPublicUserDto(updated);
+    },
+
+    async deleteUserByAdmin(adminUserId: string, targetUserId: string): Promise<void> {
+      const target = await models.user.findActiveById(targetUserId);
+      if (!target) {
+        throw ApiError.notFound('User not found', 'USER_NOT_FOUND');
+      }
+
+      const targetRole = resolveAuthoritativeUserRole(target.email, target.role);
+      if (
+        target.id === adminUserId ||
+        targetRole === 'ADMIN' ||
+        isDesignatedAdminEmail(target.email)
+      ) {
+        throw ApiError.forbidden(
+          'The designated administrator account cannot be deleted.',
+          'SINGLE_ADMIN_VIOLATION',
+        );
+      }
+
+      await models.user.deletePublicUserSafely({
+        userId: target.id,
+        fallbackCreatorId: adminUserId,
+      });
     },
   };
 }

@@ -686,6 +686,63 @@ export function buildOpenApiSpec(options: OpenApiBuildOptions = {}): JsonObject 
             '422': errorResponse('Invalid UUID'),
           },
         },
+        patch: {
+          tags: ['Users'],
+          summary: 'Update user details (name, email, or password)',
+          description:
+            'Allowed roles: `ADMIN` only. Role changes and designated admin email modifications are blocked (`403 SINGLE_ADMIN_VIOLATION`).',
+          security: BEARER_AUTH,
+          'x-roles': rolesExt(['ADMIN']),
+          parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
+          requestBody: {
+            required: true,
+            content: jsonContent({
+              type: 'object',
+              minProperties: 1,
+              additionalProperties: false,
+              properties: {
+                name: { type: 'string', minLength: 2, maxLength: 120 },
+                email: { type: 'string', format: 'email' },
+                password: { type: 'string', minLength: 8, maxLength: 128 },
+                role: { $ref: '#/components/schemas/UserRole' },
+              },
+            }),
+          },
+          responses: {
+            '200': {
+              description: 'User updated',
+              content: jsonContent({
+                type: 'object',
+                required: ['success', 'data'],
+                properties: {
+                  success: { type: 'boolean', enum: [true] },
+                  data: { $ref: '#/components/schemas/PublicUserDto' },
+                },
+              }),
+            },
+            '401': errorResponse('Unauthorized'),
+            '403': errorResponse('Forbidden (PUBLIC or single-admin policy)'),
+            '404': errorResponse('User not found'),
+            '409': errorResponse('Email already exists'),
+            '422': errorResponse('Validation error'),
+          },
+        },
+        delete: {
+          tags: ['Users'],
+          summary: 'Delete a PUBLIC user safely (preserving leads & audit reports)',
+          description:
+            'Allowed roles: `ADMIN` only. Reassigns created leads to the Admin and clears assignments without cascading lead/audit loss. Designated admin deletion is blocked (`403`).',
+          security: BEARER_AUTH,
+          'x-roles': rolesExt(['ADMIN']),
+          parameters: [{ $ref: '#/components/parameters/UuidIdParam' }],
+          responses: {
+            '204': { description: 'User deleted (No Content)' },
+            '401': errorResponse('Unauthorized'),
+            '403': errorResponse('Forbidden (PUBLIC or designated ADMIN deletion)'),
+            '404': errorResponse('User not found'),
+            '422': errorResponse('Invalid UUID'),
+          },
+        },
       },
 
       '/api/v1/leads': {
